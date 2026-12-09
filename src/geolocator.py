@@ -19,41 +19,34 @@ try:
 except Exception:
     _OCR = None
 
-geolocator = Nominatim(user_agent="satquery_dhvani_satgeo_v7")
+geolocator = Nominatim(user_agent="satquery_dhvani_satgeo_v8")
 INDEX_DIR = "data/reference_tiles"
 INDEX_META = os.path.join(INDEX_DIR, "index.json")
 
-_GEOCLIP_MODEL = None
+GLOBAL_REGIONS = [
+    "Nepal", "India", "Bhutan", "Tibet China", "Pakistan", "Bangladesh", "Sri Lanka",
+    "Japan", "Indonesia", "Thailand", "Vietnam", "United Arab Emirates",
+    "Switzerland", "Norway", "Italy", "Spain", "United Kingdom", "Germany",
+    "United States", "Canada", "Brazil", "Chile", "Australia", "Egypt", "Kenya"
+]
+
 _CLIP_MODEL = None
 _CLIP_PROCESSOR = None
+_MODEL_NAME = None
 
-def _unwrap_tensor(out):
+def _unwrap_tensor(out) -> torch.Tensor:
     if isinstance(out, torch.Tensor):
         return out
-    if hasattr(out, "pooler_output") and out.pooler_output is not None:
-        return out.pooler_output
     if hasattr(out, "image_embeds") and out.image_embeds is not None:
         return out.image_embeds
+    if hasattr(out, "text_embeds") and out.text_embeds is not None:
+        return out.text_embeds
+    if hasattr(out, "pooler_output") and out.pooler_output is not None:
+        return out.pooler_output
     return out[0]
 
-def _get_geoclip():
-    global _GEOCLIP_MODEL
-    if _GEOCLIP_MODEL is None:
-        from transformers import CLIPModel
-        if not getattr(CLIPModel.get_image_features, "_patched_tensor", False):
-            orig_fn = CLIPModel.get_image_features
-            def patched_fn(self, *args, **kwargs):
-                return _unwrap_tensor(orig_fn(self, *args, **kwargs))
-            patched_fn._patched_tensor = True
-            CLIPModel.get_image_features = patched_fn
-
-        from geoclip import GeoCLIP
-        _GEOCLIP_MODEL = GeoCLIP()
-        _GEOCLIP_MODEL.eval()
-    return _GEOCLIP_MODEL
-
 def _get_clip():
-    global _CLIP_MODEL, _CLIP_PROCESSOR
+    global _CLIP_MODEL, _CLIP_PROCESSOR, _MODEL_NAME
     if _CLIP_MODEL is None:
         from transformers import CLIPProcessor, CLIPModel
         for model_id in ["geoluck/StreetCLIP", "openai/clip-vit-base-patch32"]:
@@ -61,18 +54,30 @@ def _get_clip():
                 _CLIP_PROCESSOR = CLIPProcessor.from_pretrained(model_id)
                 _CLIP_MODEL = CLIPModel.from_pretrained(model_id)
                 _CLIP_MODEL.eval()
+                _MODEL_NAME = model_id
                 break
             except Exception:
                 continue
-    return _CLIP_MODEL, _CLIP_PROCESSOR
+    return _CLIP_MODEL, _CLIP_PROCESSOR, _MODEL_NAME
 
 def _embed_image(image_path: str) -> torch.Tensor:
-    model, processor = _get_clip()
+    model, processor, _ = _get_clip()
     img = Image.open(image_path).convert("RGB")
     inputs = processor(images=img, return_tensors="pt")
     with torch.no_grad():
         feats = _unwrap_tensor(model.get_image_features(**inputs))
         return F.normalize(feats, dim=-1)
+
+def _clip_score_texts(img: Image.Image, texts: list) -> list:
+    model, processor, _ = _get_clip()
+    img_in = processor(images=img, return_tensors="pt")
+    txt_in = processor(text=texts, return_tensors="pt", padding=True, truncation=True)
+    with torch.no_grad():
+        img_feats = F.normalize(_unwrap_tensor(model.get_image_features(**img_in)), dim=-1)
+        txt_feats = F.normalize(_unwrap_tensor(model.get_text_features(**txt_in)), dim=-1)
+        logit_scale = model.logit_scale.exp() if hasattr(model, "logit_scale") else 100.0
+        logits = logit_scale * (img_feats @ txt_feats.T)
+        return logits.softmax(dim=-1)[0].tolist()
 
 def add_reference_tile(image_path: str, place_name: str, lat: float, lon: float, notes: str = "") -> dict:
     os.makedirs(INDEX_DIR, exist_ok=True)
@@ -199,18 +204,6 @@ def _extract_ocr_location(image_path: str, region_hint: str = ""):
         pass
     return None
 
-def _format_regional_address(rev) -> str:
-    if not rev:
-        return ""
-    addr = rev.raw.get("address", {})
-    parts = [
-        addr.get("city") or addr.get("town") or addr.get("village") or addr.get("county") or addr.get("state_district"),
-        addr.get("state"),
-        addr.get("country")
-    ]
-    cleaned = [p for p in parts if p]
-    return ", ".join(dict.fromkeys(cleaned)) if cleaned else rev.address
-
 def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str = "") -> dict:
     # 1. GeoTIFF CRS Header
     geo = _extract_geotiff_coords(image_path)
@@ -270,75 +263,39 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             "visual_clues": f"Matched indexed satellite reference tile. {tile_hit['notes']}"
         }
 
-    # 5. Top-100 GeoCLIP Spatial Clustering + StreetCLIP Overhead Re-Ranking
+    # 5. Pure-Tensor StreetCLIP Overhead Retrieval + OpenStreetMap Geocoding
     try:
-        geo_model = _get_geoclip()
-        clip_model, clip_proc = _get_clip()
+        _, _, model_name = _get_clip()
         img_rgb = Image.open(image_path).convert("RGB")
 
-        top_gps, top_probs = geo_model.predict(image_path, top_k=100)
+        if region_hint.strip():
+            target_place = region_hint.strip()
+            conf_str = "User-Scoped Region"
+            top_regions = [target_place]
+        else:
+            prompts = [f"Overhead satellite imagery of {r}" for r in GLOBAL_REGIONS]
+            probs = _clip_score_texts(img_rgb, prompts)
+            ranked = sorted(zip(GLOBAL_REGIONS, probs), key=lambda x: x[1], reverse=True)
+            target_place, best_prob = ranked[0]
+            conf_str = f"{round(best_prob * 100, 1)}% regional match"
+            top_regions = [f"{r} ({round(p * 100, 1)}%)" for r, p in ranked[:3]]
 
-        clusters = []
-        for idx in range(len(top_gps)):
-            lat = float(top_gps[idx][0])
-            lon = float(top_gps[idx][1])
-            prob = float(top_probs[idx])
-            if any(abs(lat - c["lat"]) < 0.25 and abs(lon - c["lon"]) < 0.25 for c in clusters):
-                continue
-            clusters.append({"lat": lat, "lon": lon, "geo_prob": prob})
-            if len(clusters) >= 8:
-                break
-
-        candidates = []
-        hint_lower = region_hint.strip().lower()
-        for c in clusters:
-            try:
-                rev = geolocator.reverse(f"{c['lat']}, {c['lon']}", language="en", zoom=10, timeout=4)
-                clean_name = _format_regional_address(rev)
-            except Exception:
-                clean_name = f"Region ({round(c['lat'], 3)}, {round(c['lon'], 3)})"
-            if clean_name:
-                candidates.append({
-                    "name": clean_name,
-                    "lat": round(c["lat"], 5),
-                    "lon": round(c["lon"], 5),
-                    "geo_prob": c["geo_prob"]
-                })
-
-        if hint_lower:
-            scoped = [c for c in candidates if hint_lower in c["name"].lower()]
-            if scoped:
-                candidates = scoped
-            else:
-                loc = geolocator.geocode(region_hint.strip(), language="en", timeout=5)
-                if loc:
-                    candidates.insert(0, {
-                        "name": loc.address,
-                        "lat": round(loc.latitude, 5),
-                        "lon": round(loc.longitude, 5),
-                        "geo_prob": 0.5
-                    })
-
-        if len(candidates) > 1 and clip_model is not None:
-            prompts = [f"Overhead satellite imagery of {c['name']}" for c in candidates]
-            inp = clip_proc(text=prompts, images=img_rgb, return_tensors="pt", padding=True)
-            with torch.no_grad():
-                sat_probs = clip_model(**inp).logits_per_image.softmax(dim=1)[0].tolist()
-            for c, sp in zip(candidates, sat_probs):
-                c["combined"] = 0.65 * sp + 0.35 * c["geo_prob"]
-            candidates.sort(key=lambda x: x["combined"], reverse=True)
-
-        best = candidates[0]
-        alt_list = [c["name"] for c in candidates[1:3]]
-        alt_str = f" | Other candidates: {', '.join(alt_list)}" if alt_list else ""
+        lat, lon, resolved_name = None, None, target_place
+        try:
+            loc = geolocator.geocode(target_place, language="en", timeout=5)
+            if loc:
+                lat, lon = round(loc.latitude, 5), round(loc.longitude, 5)
+                resolved_name = loc.address
+        except Exception:
+            pass
 
         return {
-            "method": "GeoCLIP Top-100 + StreetCLIP Overhead Re-Ranking",
-            "identified_place": best["name"],
-            "latitude": best["lat"],
-            "longitude": best["lon"],
-            "confidence": f"{round(best.get('combined', best['geo_prob']) * 100, 1)}% regional confidence",
-            "visual_clues": f"Matched overhead terrain/water-urban structure ({scene_clues}){alt_str}."
+            "method": f"StreetCLIP Overhead Retrieval ({model_name.split('/')[-1]})",
+            "identified_place": resolved_name,
+            "latitude": lat,
+            "longitude": lon,
+            "confidence": conf_str,
+            "visual_clues": f"Top visual candidates: {', '.join(top_regions)}. ({scene_clues})"
         }
     except Exception as e:
         return {
