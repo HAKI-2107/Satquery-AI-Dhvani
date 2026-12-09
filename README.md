@@ -1,5 +1,6 @@
 # SATQUERY-AI by DHVANI
 
+[![SATQUERY-AI CI](https://github.com)](https://github.com)
 [![Live App](https://shields.io)](https://streamlit.app)
 [![CI Pipeline](https://github.com)](https://github.com)
 
