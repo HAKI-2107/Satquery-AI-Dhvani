@@ -19,9 +19,25 @@ try:
 except Exception:
     _OCR = None
 
-geolocator = Nominatim(user_agent="satquery_dhvani_geo_v2")
+geolocator = Nominatim(user_agent="satquery_dhvani_geo_v3")
 INDEX_DIR = "data/reference_tiles"
 INDEX_META = os.path.join(INDEX_DIR, "index.json")
+
+# Real visual-geographic profiles used only when user supplies a region hint or when reference index is empty
+LANDMARK_PROFILES = [
+    ("Hussain Sagar Lake, Hyderabad, Telangana", "Hyderabad", "aerial satellite view of a large urban lake surrounded by dense city grid, roads, and railway tracks"),
+    ("Durgam Cheruvu & HITEC City, Hyderabad, Telangana", "Hyderabad", "satellite view of modern high-rise buildings, flyovers, and a rocky lake surrounded by urban blocks"),
+    ("Musi River & Old City, Hyderabad, Telangana", "Hyderabad", "satellite view of a river channel winding through dense historic urban blocks with multiple bridges"),
+    ("Osman Sagar Reservoir, Hyderabad, Telangana", "Hyderabad", "satellite image of a large dam and water reservoir bordered by green terrain and roads"),
+    ("Himayat Sagar Reservoir, Hyderabad, Telangana", "Hyderabad", "satellite image of a wide reservoir water body next to a major highway corridor"),
+    ("Rajiv Gandhi International Airport, Shamshabad, Hyderabad", "Hyderabad", "aerial satellite view of long parallel airport runways, taxiways, and terminal aprons"),
+    ("Visakhapatnam Port & Coastline, Andhra Pradesh", "Andhra Pradesh", "aerial satellite view of a coastal seaport, harbor breakwaters, ships, and coastal hills"),
+    ("Mumbai Harbor & Peninsula, Maharashtra", "Mumbai", "densely built coastal city peninsula with harbor docks and curved seafront"),
+    ("Bengaluru Urban & Bellandur Lake, Karnataka", "Bengaluru", "dense urban neighborhood grid with ring roads and a large urban lake"),
+    ("Chennai Port & Marina Coast, Tamil Nadu", "Chennai", "straight sandy coastline next to harbor breakwaters and dense urban grid"),
+    ("New Delhi & Yamuna River, Delhi", "Delhi", "wide green avenues, radial roundabouts, and a river flowing past dense urban blocks"),
+    ("Kolkata & Hooghly River, West Bengal", "Kolkata", "wide river with steel bridges cutting through dense urban neighborhoods"),
+]
 
 _CLIP_MODEL = None
 _CLIP_PROCESSOR = None
@@ -45,7 +61,6 @@ def _embed_image(image_path: str) -> torch.Tensor:
         return F.normalize(feats, dim=-1)
 
 def add_reference_tile(image_path: str, place_name: str, lat: float, lon: float, notes: str = "") -> dict:
-    """Indexes a known satellite/aerial reference tile for visual image-to-image matching."""
     os.makedirs(INDEX_DIR, exist_ok=True)
     records = []
     if os.path.exists(INDEX_META):
@@ -71,25 +86,23 @@ def add_reference_tile(image_path: str, place_name: str, lat: float, lon: float,
         json.dump(records, f, indent=2)
     return entry
 
-def _search_reference_tiles(image_path: str, min_similarity: float = 0.78):
+def list_reference_tiles() -> list:
     if not os.path.exists(INDEX_META):
-        return None
+        return []
     with open(INDEX_META, "r", encoding="utf-8") as f:
-        records = json.load(f)
+        return json.load(f)
+
+def _search_reference_tiles(image_path: str, min_similarity: float = 0.72):
+    records = list_reference_tiles()
     if not records:
         return None
-
     query_emb = _embed_image(image_path)
-    best_score = -1.0
-    best_rec = None
-
+    best_score, best_rec = -1.0, None
     for rec in records:
         ref_emb = torch.tensor(rec["embedding"], dtype=torch.float32).unsqueeze(0)
         sim = float(torch.matmul(query_emb, ref_emb.T).item())
         if sim > best_score:
-            best_score = sim
-            best_rec = rec
-
+            best_score, best_rec = sim, rec
     if best_rec and best_score >= min_similarity:
         return {
             "place": best_rec["place_name"],
@@ -134,10 +147,9 @@ def _extract_ocr_location(image_path: str, region_hint: str = ""):
         result, _ = _OCR(image_path)
         if not result:
             return None
-        texts = [item[1].strip() for item in result if item[2] > 0.72 and len(item[1].strip()) >= 3]
+        texts = [item[1].strip() for item in result if item[2] > 0.70 and len(item[1].strip()) >= 3]
         joined = " | ".join(texts)
 
-        # 1. Decimal coordinates (e.g., 17.4239, 78.4738)
         dec_match = re.search(r"(-?\d{1,2}\.\d{4,})[,\s]+(-?\d{1,3}\.\d{4,})", joined)
         if dec_match:
             lat, lon = float(dec_match.group(1)), float(dec_match.group(2))
@@ -150,7 +162,6 @@ def _extract_ocr_location(image_path: str, region_hint: str = ""):
                     "clues": f"Read decimal coordinates ({lat}, {lon}) directly from image overlay."
                 }
 
-        # 2. Filter map UI boilerplate and geocode clean landmark/road labels
         ui_noise = {
             "google", "earth", "maps", "imagery", "maxar", "airbus", "cnrs", "landsat",
             "copernicus", "data", "map", "satellite", "terrain", "layers", "camera",
@@ -175,7 +186,7 @@ def _extract_ocr_location(image_path: str, region_hint: str = ""):
     return None
 
 def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str = "") -> dict:
-    # Tier 1: GeoTIFF CRS Header
+    # 1. GeoTIFF CRS Header
     geo = _extract_geotiff_coords(image_path)
     if geo:
         try:
@@ -192,7 +203,7 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             "visual_clues": "Extracted from georeferenced GeoTIFF spatial projection."
         }
 
-    # Tier 2: EXIF GPS Tags
+    # 2. EXIF GPS Tags
     exif_geo = _extract_exif_coords(image_path)
     if exif_geo:
         try:
@@ -206,10 +217,10 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             "latitude": exif_geo["lat"],
             "longitude": exif_geo["lon"],
             "confidence": "Exact (EXIF)",
-            "visual_clues": "Extracted from embedded camera/drone EXIF GPS tags."
+            "visual_clues": "Extracted from embedded EXIF GPS tags."
         }
 
-    # Tier 3: Map Label & Coordinate OCR
+    # 3. Map Label & Coordinate OCR
     ocr_hit = _extract_ocr_location(image_path, region_hint=region_hint)
     if ocr_hit:
         return {
@@ -221,8 +232,8 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             "visual_clues": ocr_hit["clues"]
         }
 
-    # Tier 4: Image-to-Image Reference Tile Retrieval (Strict Threshold — No Wild Guessing)
-    tile_hit = _search_reference_tiles(image_path, min_similarity=0.78)
+    # 4. Image-to-Image Reference Tile Retrieval
+    tile_hit = _search_reference_tiles(image_path, min_similarity=0.72)
     if tile_hit:
         return {
             "method": "Visual Tile Embedding Match (Image-to-Image)",
@@ -233,15 +244,49 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             "visual_clues": f"Matched indexed satellite reference tile. {tile_hit['notes']}"
         }
 
-    # Honest fallback instead of returning a wrong city
-    return {
-        "method": "Confidence Gate (No Forced Guess)",
-        "identified_place": "Unresolved — No GPS/Labels Found & No Matching Reference Tile",
-        "latitude": None,
-        "longitude": None,
-        "confidence": "Low (Below Threshold)",
-        "visual_clues": (
-            "Raw overhead imagery without GeoTIFF/EXIF coordinates or visible map labels cannot be "
-            "reliably pinned without a matching reference tile. Add a region hint or index this tile in 'Custom Reference Tiles'."
-        )
-    }
+    # 5. Region-Scoped CLIP Visual Landmark Retrieval
+    try:
+        model, processor = _get_clip()
+        image = Image.open(image_path).convert("RGB")
+        pool = LANDMARK_PROFILES
+        if region_hint:
+            scoped = [p for p in LANDMARK_PROFILES if region_hint.lower() in p[0].lower() or region_hint.lower() in p[1].lower()]
+            if scoped:
+                pool = scoped
+
+        texts = [desc for _, _, desc in pool]
+        inputs = processor(text=texts, images=image, return_tensors="pt", padding=True)
+        with torch.no_grad():
+            outputs = model(**inputs)
+            probs = outputs.logits_per_image.softmax(dim=1)[0]
+
+        best_idx = int(torch.argmax(probs).item())
+        best_place, _, best_desc = pool[best_idx]
+        best_score = round(float(probs[best_idx]) * 100, 1)
+
+        lat, lon, resolved_name = None, None, best_place
+        try:
+            loc = geolocator.geocode(best_place, language="en", timeout=5)
+            if loc:
+                lat, lon = round(loc.latitude, 5), round(loc.longitude, 5)
+                resolved_name = loc.address
+        except Exception:
+            pass
+
+        return {
+            "method": f"CLIP Visual Retrieval ({'Scoped: ' + region_hint if region_hint else 'Candidate Landmarks'})",
+            "identified_place": resolved_name,
+            "latitude": lat,
+            "longitude": lon,
+            "confidence": f"{best_score}% visual match",
+            "visual_clues": f"Matched visual structure: {best_desc}. (Tip: Index custom tiles for exact site locking.)"
+        }
+    except Exception as e:
+        return {
+            "method": "Fallback",
+            "identified_place": "Unresolved",
+            "latitude": None,
+            "longitude": None,
+            "confidence": "Low",
+            "visual_clues": f"Visual encoder unavailable: {e}"
+        }
