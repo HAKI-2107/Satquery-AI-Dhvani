@@ -12,6 +12,19 @@ from src.place_index import build_reference_index, REF_DIR
 app = typer.Typer(help="SATQUERY-AI by DHVANI — Remote Sensing & Visual Geolocalization CLI")
 console = Console(stderr=True)
 
+CLI_SAMPLES = {
+    "kathmandu": {"image": "sample_pack/Kathmandu_Valley_Nepal.png"},
+    "hyderabad": {"image": "sample_pack/Hussain_Sagar_Hyderabad.png"},
+    "change": {
+        "before": "sample_pack/Urban_Change_Before_2021.png",
+        "after": "sample_pack/Urban_Change_After_2026.png"
+    },
+    "sar": {
+        "optical": "sample_pack/Godavari_Flood_Optical_Cloudy.png",
+        "sar": "sample_pack/Godavari_Flood_SAR_VV.png"
+    }
+}
+
 @app.callback()
 def main():
     """SATQUERY-AI by DHVANI."""
@@ -24,16 +37,16 @@ def index_places():
     console.print(f"[cyan]Indexing reference satellite tiles in {REF_DIR}...[/cyan]")
     model, processor = get_clip()
     count = build_reference_index(model, processor)
-    console.print(f"[bold green]Indexed {count} reference tiles.[/bold green] Name files like 'Hussain_Sagar_Hyderabad.png' for automatic geolocation.")
+    console.print(f"[bold green]Indexed {count} reference tiles.[/bold green]")
 
 @app.command()
 def ask(
+    sample: Optional[str] = typer.Option(None, "--sample", "-s", help="Built-in sample: kathmandu | hyderabad | change | sar"),
     image: Optional[str] = typer.Option(None, "--image", "-i", help="Single satellite/aerial image"),
     before: Optional[str] = typer.Option(None, "--before", help="Before image (T1)"),
     after: Optional[str] = typer.Option(None, "--after", help="After image (T2)"),
     optical: Optional[str] = typer.Option(None, "--optical", help="Optical image"),
     sar: Optional[str] = typer.Option(None, "--sar", help="SAR image"),
-    region: str = typer.Option("", "--region", "-r", help="Optional region/state filter (e.g., Hyderabad, Telangana)"),
     prompt: Optional[str] = typer.Option(None, "--prompt", "-p", help="Natural-language query"),
     as_json: bool = typer.Option(False, "--json", help="Output raw JSON audit trace")
 ):
@@ -42,8 +55,16 @@ def ask(
     if not prompt:
         prompt = "What is observed in this image and where is this place?"
 
-    inputs = {"image": image, "before": before, "after": after, "optical": optical, "sar": sar}
-    result = run_agentic_pipeline(prompt, inputs, region_hint=region)
+    if sample:
+        key = sample.strip().lower()
+        if key not in CLI_SAMPLES:
+            console.print(f"[bold red]Unknown sample '{sample}'.[/bold red] Choose from: {', '.join(CLI_SAMPLES.keys())}")
+            raise typer.Exit(code=1)
+        inputs = CLI_SAMPLES[key]
+    else:
+        inputs = {"image": image, "before": before, "after": after, "optical": optical, "sar": sar}
+
+    result = run_agentic_pipeline(prompt, inputs)
 
     if result.get("status") != "success":
         console.print(f"[bold red]Error:[/bold red] {result.get('errors')}")

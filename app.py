@@ -30,6 +30,14 @@ SAMPLES = {
             "before": "sample_pack/Urban_Change_Before_2021.png",
             "after": "sample_pack/Urban_Change_After_2026.png"
         }
+    },
+    "Godavari Flood Under Clouds (Optical + SAR Pair)": {
+        "mode": "Cross-Modal SAR + Optical",
+        "prompt": "Detect flooded zones beneath cloud cover using Optical and SAR imagery.",
+        "inputs": {
+            "optical": "sample_pack/Godavari_Flood_Optical_Cloudy.png",
+            "sar": "sample_pack/Godavari_Flood_SAR_VV.png"
+        }
     }
 }
 
@@ -49,6 +57,8 @@ if input_source == "Try 1-Click Sample Gallery":
 
     if "image" in inputs and os.path.exists(inputs["image"]):
         st.sidebar.image(inputs["image"], caption="Selected Sample Preview", use_container_width=True)
+    elif "optical" in inputs and os.path.exists(inputs["optical"]):
+        st.sidebar.image([inputs["optical"], inputs["sar"]], caption=["Optical (Cloudy)", "SAR (All-Weather)"], width=130)
     elif "before" in inputs and os.path.exists(inputs["before"]):
         st.sidebar.image([inputs["before"], inputs["after"]], caption=["Before (2021)", "After (2026)"], width=130)
 else:

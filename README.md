@@ -1,6 +1,7 @@
 # SATQUERY-AI by DHVANI
 
 [![Live App](https://shields.io)](https://streamlit.app)
+[![CI Pipeline](https://github.com)](https://github.com)
 
 **Live App:** [https://streamlit.app](https://streamlit.app)
 
@@ -10,27 +11,26 @@ SATQUERY-AI analyzes satellite and aerial imagery to describe landmarks in clear
 
 ---
 
+## Live App Preview & Animated Walkthrough
+
+| Live Dashboard Preview | Bi-Temporal Change Walkthrough |
+|---|---|
+| ![Live App Preview](assets/app_preview.png) | ![Demo Walkthrough](assets/demo_walkthrough.gif) |
+
+---
+
 ## Sample Image Gallery & 1-Click Download Pack
 
-Download the ready-to-test sample bundle directly from the repo or test it inside the live Streamlit app's **1-Click Sample Gallery**:
+Test all four analysis modes directly inside the live app's **1-Click Sample Gallery** or download the full sample bundle:
 
 * **Download Full Pack:** [`sample_pack/SatQuery_Sample_Pack.zip`](sample_pack/SatQuery_Sample_Pack.zip)
 
-| Sample Scene | Test Mode | Preview |
+| Sample Scene | Analysis Mode | Preview |
 |---|---|---|
 | **Kathmandu Valley, Nepal** (`sample_pack/Kathmandu_Valley_Nepal.png`) | Single-Image Observation & Place Finder | ![Kathmandu Sample](sample_pack/Kathmandu_Valley_Nepal.png) |
 | **Hussain Sagar, Hyderabad** (`sample_pack/Hussain_Sagar_Hyderabad.png`) | Urban & Water Land-Cover Analysis | ![Hyderabad Sample](sample_pack/Hussain_Sagar_Hyderabad.png) |
 | **Urban Expansion (2021 vs 2026)** (`Urban_Change_Before_2021.png` → `Urban_Change_After_2026.png`) | Bi-Temporal Change Detection | ![Change Before](sample_pack/Urban_Change_Before_2021.png) |
-
----
-
-## Key Features
-
-* **Plain-English Landmark & Scene Narration:** Translates complex satellite imagery into clear, everyday sentences describing buildings, water bodies, roads, bridges, and terrain without overwhelming technical jargon.
-* **Bi-Temporal Change Intelligence:** Compares earlier and newer imagery side-by-side to highlight urban expansion, land clearing, or water-level shifts.
-* **Worldwide Place & Location Finder:** Automatically resolves locations from GeoTIFF coordinates, EXIF GPS tags, visible map/road labels (OCR), custom indexed reference tiles, and global visual terrain matching backed by an offline worldwide gazetteer database.
-* **Cross-Modal Optical + SAR Support:** Combines optical and Synthetic Aperture Radar (SAR) imagery for all-weather ground observation.
-* **Dual Interface (Web App + CLI):** Use the interactive Streamlit web dashboard or run fast terminal workflows directly from Git Bash.
+| **Godavari Flood (Optical + SAR Pair)** (`Godavari_Flood_Optical_Cloudy.png` + `Godavari_Flood_SAR_VV.png`) | Cross-Modal All-Weather Flood Mapping | ![SAR Flood](sample_pack/Godavari_Flood_SAR_VV.png) |
 
 ---
 
@@ -44,12 +44,12 @@ source venv/Scripts/activate   # On Linux/Mac: source venv/bin/activate
 pip install -r requirements.txt
 streamlit run app.py
 
-# Observe a single scene and identify its location
-./satquery ask --image sample_pack/Kathmandu_Valley_Nepal.png -p "What is observed and where is this place?"
+# Test all 4 modes immediately with built-in samples:
+./satquery ask --sample kathmandu
+./satquery ask --sample hyderabad
+./satquery ask --sample change
+./satquery ask --sample sar
 
-# Compare two dates to detect changes
-./satquery ask --before sample_pack/Urban_Change_Before_2021.png --after sample_pack/Urban_Change_After_2026.png -p "What changed between these two dates?"
-
-# Index custom reference satellite tiles for exact visual matching
-./satquery index-places
+# Or run on your own satellite images:
+./satquery ask --image path/to/scene.png -p "What is observed and where is this place?"
 

@@ -1,0 +1,38 @@
+name: SATQUERY-AI Pipeline & CLI Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify-pipeline:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install lightweight test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install typer rich pillow numpy pandas opencv-python-headless geopy geonamescache requests
+
+      - name: Build Offline Worldwide Places DB
+        run: |
+          python -c "from src.world_db import init_world_database, search_world_place; init_world_database(); assert search_world_place('Kathmandu, Nepal') is not None"
+
+      - name: Run CLI Sample Suite (Kathmandu, Hyderabad, Change, SAR)
+        env:
+          STREAMLIT_SHARING_MODE: "true"
+        run: |
+          chmod +x satquery
+          python src/cli.py ask --sample kathmandu --json > /dev/null
+          python src/cli.py ask --sample hyderabad --json > /dev/null
+          python src/cli.py ask --sample change --json > /dev/null
+          python src/cli.py ask --sample sar --json > /dev/null
