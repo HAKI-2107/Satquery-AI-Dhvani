@@ -1,0 +1,28 @@
+{
+  "Hyderabad Lake & Urban VQA (VRSBench / Sentinel-2)": {
+    "mode": "Single-Image Observation",
+    "dataset_tag": "VRSBench + Sentinel-2 (10m GSD)",
+    "default_prompt": "What is observed in this scene? Quantify surface water and built-up structures.",
+    "inputs": {
+      "image": "data/samples/hyderabad_sentinel2_scene.png"
+    }
+  },
+  "Hyderabad ORR Urban Expansion (CDVQA 2021 vs 2026)": {
+    "mode": "Bi-Temporal Change Analysis",
+    "dataset_tag": "CDVQA + BigEarthNet-LoRA",
+    "default_prompt": "What changed along the Outer Ring Road corridor between 2021 and 2026?",
+    "inputs": {
+      "before": "data/samples/orr_corridor_t1_2021.png",
+      "after": "data/samples/orr_corridor_t2_2026.png"
+    }
+  },
+  "Monsoon Flood Under Cloud Cover (Sentinel-2 + RISAT/Sentinel-1 SAR)": {
+    "mode": "Cross-Modal SAR + Optical",
+    "dataset_tag": "BigEarthNet.txt Cross-Modal Pair",
+    "default_prompt": "Detect inundated flood extent beneath monsoon cloud cover.",
+    "inputs": {
+      "optical": "data/samples/godavari_flood_optical_cloudy.png",
+      "sar": "data/samples/godavari_flood_sar_vv.png"
+    }
+  }
+}
