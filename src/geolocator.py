@@ -58,6 +58,8 @@ def _embed_image(image_path: str) -> torch.Tensor:
     inputs = processor(images=img, return_tensors="pt")
     with torch.no_grad():
         feats = model.get_image_features(**inputs)
+        if not isinstance(feats, torch.Tensor):
+            feats = getattr(feats, "pooler_output", feats[0])
         return F.normalize(feats, dim=-1)
 
 def add_reference_tile(image_path: str, place_name: str, lat: float, lon: float, notes: str = "") -> dict:
