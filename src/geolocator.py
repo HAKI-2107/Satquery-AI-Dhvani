@@ -34,7 +34,11 @@ def _get_geoclip():
         _orig_get_img_feats = CLIPModel.get_image_features
         def _tensor_get_img_feats(self, *args, **kwargs):
             out = _orig_get_img_feats(self, *args, **kwargs)
-            return out if isinstance(out, torch.Tensor) else getattr(out, "pooler_output", out[0])
+            if isinstance(out, torch.Tensor):
+                return out
+            if hasattr(out, "pooler_output"):
+                return out.pooler_output
+            return out[0]
         CLIPModel.get_image_features = _tensor_get_img_feats
         from geoclip import GeoCLIP
         _GEOCLIP_MODEL = GeoCLIP()
