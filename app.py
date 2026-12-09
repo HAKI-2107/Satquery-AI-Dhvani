@@ -374,6 +374,75 @@ with tab_live:
             st.error(f"Time-Series Aggregation Error: {te}")
 
     st.divider()
+    st.subheader("Side-by-Side 12-Month Location Comparison (NDVI & Land Surface Temperature)")
+    sc1, sc2 = st.columns(2)
+    with sc1:
+        place_a = st.text_input("Location A (Place or Lat, Lon)", value="Yanam, Andhra Pradesh", key="comp_a")
+    with sc2:
+        place_b = st.text_input("Location B (Place or Lat, Lon)", value="Visakhapatnam, Andhra Pradesh", key="comp_b")
+
+    if st.button("Compare 12-Month NDVI & Surface Temp (Location A vs. B)"):
+        try:
+            with st.spinner("Fetching 12-month Sentinel-2 NDVI & Landsat 8/9 LST for both locations..."):
+                def _parse_place_or_coords(raw: str):
+                    parts = [x.strip() for x in raw.split(",")]
+                    if len(parts) == 2:
+                        try:
+                            return resolve_target_coords(lat=float(parts[0]), lon=float(parts[1]))
+                        except ValueError:
+                            pass
+                    return resolve_target_coords(place_query=raw)
+
+                coords_a = _parse_place_or_coords(place_a)
+                coords_b = _parse_place_or_coords(place_b)
+
+                rows_a = fetch_12month_timeseries(coords_a["lat"], coords_a["lon"], radius_km=min(radius_km, 8))
+                rows_b = fetch_12month_timeseries(coords_b["lat"], coords_b["lon"], radius_km=min(radius_km, 8))
+
+            label_a = coords_a["place"].split(",")[0].strip()
+            label_b = coords_b["place"].split(",")[0].strip()
+            if label_a == label_b:
+                label_a = f"{label_a} (A)"
+                label_b = f"{label_b} (B)"
+
+            merged_rows = []
+            for ra, rb in zip(rows_a, rows_b):
+                merged_rows.append({
+                    "Month": ra["Month"],
+                    f"{label_a} NDVI": ra["Sentinel-2 NDVI"],
+                    f"{label_b} NDVI": rb["Sentinel-2 NDVI"],
+                    f"{label_a} LST (°C)": ra["Land Surface Temp (°C)"],
+                    f"{label_b} LST (°C)": rb["Land Surface Temp (°C)"]
+                })
+
+            df_comp = pd.DataFrame(merged_rows).set_index("Month")
+
+            # Compute annual mean summary delta
+            mean_ndvi_a = df_comp[f"{label_a} NDVI"].dropna().mean()
+            mean_ndvi_b = df_comp[f"{label_b} NDVI"].dropna().mean()
+            mean_lst_a = df_comp[f"{label_a} LST (°C)"].dropna().mean()
+            mean_lst_b = df_comp[f"{label_b} LST (°C)"].dropna().mean()
+
+            st.success(
+                f"**Annual Mean Comparison:** **{label_a}** (`{coords_a['lat']}, {coords_a['lon']}`) — "
+                f"NDVI `{mean_ndvi_a:.3f}`, LST `{mean_lst_a:.1f} °C`  vs.  "
+                f"**{label_b}** (`{coords_b['lat']}, {coords_b['lon']}`) — "
+                f"NDVI `{mean_ndvi_b:.3f}`, LST `{mean_lst_b:.1f} °C`"
+            )
+
+            cc1, cc2 = st.columns(2)
+            with cc1:
+                st.markdown(f"**12-Month Vegetation Vigor (NDVI): {label_a} vs. {label_b}**")
+                st.line_chart(df_comp[[f"{label_a} NDVI", f"{label_b} NDVI"]], color=["#1a9850", "#2b8cbe"])
+            with cc2:
+                st.markdown(f"**12-Month Land Surface Temperature (°C): {label_a} vs. {label_b}**")
+                st.line_chart(df_comp[[f"{label_a} LST (°C)", f"{label_b} LST (°C)"]], color=["#d73027", "#fdae61"])
+
+            st.table(merged_rows)
+        except Exception as ce:
+            st.error(f"Side-by-Side Comparison Error: {ce}")
+
+    st.divider()
     st.subheader("Sentinel-1 SAR Bi-Temporal Flood Inundation Mapper (Pre-Flood vs. Post-Flood dB)")
     fc1, fc2, fc3 = st.columns(3)
     with fc1:
