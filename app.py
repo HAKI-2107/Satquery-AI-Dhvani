@@ -4,20 +4,22 @@ import pandas as pd
 import streamlit as st
 from src.agent import run_agentic_pipeline
 from src.geolocator import add_reference_tile, list_reference_tiles
-from src.gee_feed import resolve_target_coords, fetch_live_sentinel_feed
+from src.gee_feed import resolve_target_coords, fetch_live_sentinel_feed, fetch_gee_agronomy_layers
 from src.spectral_engine import analyze_full_change
+from src.agronomy_engine import analyze_plantation_and_disease
 
 st.set_page_config(page_title="SATQUERY-AI by DHVANI", layout="wide")
 st.title("SATQUERY-AI by DHVANI")
-st.caption("Live Google Earth Engine Feed, Upload-to-Live Verification & Spectral Morphology")
+st.caption("Live Google Earth Engine Feed • Plantation & Plant Disease Diagnostics • Visual Geolocalization")
 
-tab_upload, tab_live, tab_tiles = st.tabs([
+tab_upload, tab_agro, tab_live, tab_tiles = st.tabs([
     "Upload Image -> Check Live GEE Feed",
+    "Plantation & Plant Disease Lab",
     "Direct Live GEE Satellite Search",
     "Custom Reference Tiles"
 ])
 
-# --- TAB 1: UPLOAD ANY IMAGE -> RESOLVE LOCATION -> FETCH LIVE GEE DATA ---
+# --- TAB 1: UPLOAD ANY IMAGE -> RESOLVE LOCATION -> LIVE GEE + PLANTATION CHECK ---
 with tab_upload:
     st.subheader("Upload an Image to Cross-Check Against Live Google Earth Engine")
     st.sidebar.header("Upload Imagery")
@@ -25,16 +27,16 @@ with tab_upload:
         "Upload Mode",
         ["Single Image + Live GEE Check", "Compare Two Uploaded Dates (T1 vs T2)", "Uploaded SAR + Optical Pair"]
     )
-    region_hint = st.sidebar.text_input("Region / State Hint (Optional)", placeholder="e.g. Andhra Pradesh, Hyderabad")
-    auto_gee = st.sidebar.checkbox("Auto-fetch Live Sentinel-2 & SAR from GEE", value=True)
+    region_hint = st.sidebar.text_input("Region / State Hint (Optional)", placeholder="e.g. Andhra Pradesh, Yanam, Hyderabad")
+    auto_gee = st.sidebar.checkbox("Auto-fetch Live Sentinel-2 & Plantation Layers from GEE", value=True)
     gee_radius = st.sidebar.slider("Live GEE Swath Radius (km)", min_value=2, max_value=25, value=6)
 
     inputs = {}
     os.makedirs("data/uploads", exist_ok=True)
 
     if mode == "Single Image + Live GEE Check":
-        default_q = "Identify this location, fetch the latest live Google Earth Engine pass, and analyze what changed."
-        f = st.sidebar.file_uploader("Upload Satellite / Aerial / Landmark Image", type=["tif", "tiff", "png", "jpg", "jpeg"])
+        default_q = "Identify this location, inspect plantation health, and cross-check live Google Earth Engine."
+        f = st.sidebar.file_uploader("Upload Satellite / Aerial / Crop Image", type=["tif", "tiff", "png", "jpg", "jpeg"])
         if f:
             p = f"data/uploads/{f.name}"
             open(p, "wb").write(f.read())
@@ -62,7 +64,7 @@ with tab_upload:
         if not inputs:
             st.warning("Please upload your image(s) in the left sidebar first.")
         else:
-            with st.spinner("1/2 Analyzing uploaded scene & resolving coordinates..."):
+            with st.spinner("Running full-scene spectral segmentation, plantation health check, and geolocalization..."):
                 res = run_agentic_pipeline(prompt, inputs, region_hint=region_hint)
 
             if res["status"] != "success":
@@ -72,9 +74,14 @@ with tab_upload:
                 geo = report["geolocation"]
                 metrics = report["metrics"]
                 task = res["auditable_trace"]["selected_task"]
+                orig_img = inputs.get("image") or inputs.get("after") or inputs.get("optical")
 
                 st.subheader("1. Uploaded Scene Remote-Sensing Analysis")
                 st.markdown(report["headline"])
+
+                # Automatic Plantation & Crop Stress Check on Uploaded Image
+                agro_res = analyze_plantation_and_disease(orig_img, out_path="outputs/upload_agronomy.png")
+                st.info(f"**Plantation & Vegetation Health Check (Score: {agro_res['health_score']}/100):** {agro_res['diagnosis']}")
 
                 st.divider()
                 st.subheader("2. Resolved Place & Coordinates")
@@ -88,12 +95,12 @@ with tab_upload:
                         st.write(f"**Coordinates:** `{geo['latitude']}, {geo['longitude']}`")
                         st.map(pd.DataFrame({"lat": [geo["latitude"]], "lon": [geo["longitude"]]}), zoom=11)
 
-                # --- AUTOMATIC LIVE GOOGLE EARTH ENGINE VERIFICATION ---
+                # Live Google Earth Engine Verification + Multispectral NDVI/NDMI
                 if auto_gee and geo["latitude"] is not None and geo["longitude"] is not None:
                     st.divider()
-                    st.subheader("3. Live Google Earth Engine Satellite Verification (Latest Overpass)")
+                    st.subheader("3. Live Google Earth Engine Satellite & Plantation Verification")
                     try:
-                        with st.spinner(f"2/2 Querying Google Earth Engine at ({geo['latitude']}, {geo['longitude']})..."):
+                        with st.spinner(f"Querying Google Earth Engine at ({geo['latitude']}, {geo['longitude']})..."):
                             end_dt = datetime.date.today()
                             start_dt = end_dt - datetime.timedelta(days=60)
                             live_s2 = fetch_live_sentinel_feed(
@@ -105,23 +112,31 @@ with tab_upload:
                                 sensor="Sentinel-2 Optical",
                                 out_path="data/uploads/gee_matched_s2.png"
                             )
-                            orig_img = inputs.get("image") or inputs.get("after") or inputs.get("optical")
                             live_delta = analyze_full_change(
                                 orig_img,
                                 live_s2["image_path"],
                                 out_path="outputs/upload_vs_live_change.png"
                             )
+                            agro_gee = fetch_gee_agronomy_layers(
+                                lat=geo["latitude"],
+                                lon=geo["longitude"],
+                                radius_km=gee_radius
+                            )
 
-                        st.success(f"**Live Satellite Pass Found:** {live_s2['acquisition_info']}")
-                        st.info(
-                            f"**Uploaded vs. Live Overpass Delta:** Detected **{live_delta['changed_pct']}%** radiometric/structural difference "
-                            f"between your uploaded image and the latest Sentinel-2 pass at `{geo['latitude']}, {geo['longitude']}`."
+                        st.success(
+                            f"**Live Pass:** {live_s2['acquisition_info']}  |  "
+                            f"**True Sentinel-2 Mean NDVI:** `{agro_gee['mean_ndvi']}`  |  **Mean Moisture (NDMI):** `{agro_gee['mean_ndmi']}`"
                         )
 
                         lc1, lc2, lc3 = st.columns(3)
                         lc1.image(orig_img, caption="Your Uploaded Image", use_container_width=True)
-                        lc2.image(live_s2["image_path"], caption=f"Live Google Earth Engine ({live_s2['acquisition_info'].split('|')[0].strip()})", use_container_width=True)
-                        lc3.image(live_delta["visual_path"], caption="Uploaded vs. Live Change Overlay", use_container_width=True)
+                        lc2.image(live_s2["image_path"], caption="Live GEE Sentinel-2 RGB", use_container_width=True)
+                        lc3.image(live_delta["visual_path"], caption=f"Uploaded vs. Live Delta ({live_delta['changed_pct']}%)", use_container_width=True)
+
+                        ag1, ag2, ag3 = st.columns(3)
+                        ag1.image(agro_res["visual_path"], caption="Uploaded Canopy & Stress Mask", use_container_width=True)
+                        ag2.image(agro_gee["ndvi_path"], caption=f"Live GEE Plantation NDVI (Mean: {agro_gee['mean_ndvi']})", use_container_width=True)
+                        ag3.image(agro_gee["stress_path"], caption=f"Live GEE Moisture/Stress NDMI (Mean: {agro_gee['mean_ndmi']})", use_container_width=True)
                     except Exception as gee_err:
                         st.warning(f"Live Google Earth Engine check skipped: {gee_err}")
 
@@ -137,7 +152,6 @@ with tab_upload:
                 else:
                     st.subheader("Uploaded Scene Segmentation & Spectral Metrics")
                     c1, c2 = st.columns(2)
-                    orig_img = inputs.get("image") or inputs.get("optical")
                     c1.image(orig_img, caption="Original Input Scene", use_container_width=True)
                     c2.image(report["visual_evidence"], caption="Land-Cover & Structural Feature Overlay", use_container_width=True)
 
@@ -154,32 +168,67 @@ with tab_upload:
                         st.markdown("**9-Sector Spatial Grid Breakdown**")
                         st.table(metrics["quadrants"])
 
-                    if metrics["detections"]:
-                        st.markdown("**Segmented Feature Zones & Shape Compactness**")
-                        st.table(metrics["detections"])
+# --- TAB 2: DEDICATED PLANTATION & PLANT DISEASE LAB ---
+with tab_agro:
+    st.subheader("Plantation Canopy, Chlorosis & Plant Disease Diagnostics")
+    st.write("Upload a satellite/drone plantation scene or a close-up leaf/crop photo to detect canopy vigor, chlorosis (yellowing), and necrotic blight/disease zones.")
 
-# --- TAB 2: DIRECT LIVE GOOGLE EARTH ENGINE SATELLITE SEARCH ---
+    agro_file = st.file_uploader("Upload Plantation / Field / Leaf Image", type=["png", "jpg", "jpeg", "tif", "tiff"], key="agro_up")
+    if st.button("Run Plantation & Disease Diagnostic", type="primary"):
+        if not agro_file:
+            st.warning("Upload an image above first.")
+        else:
+            os.makedirs("data/uploads", exist_ok=True)
+            ap = f"data/uploads/agro_{agro_file.name}"
+            open(ap, "wb").write(agro_file.read())
+            diag = analyze_plantation_and_disease(ap, out_path="outputs/lab_agronomy.png")
+
+            st.subheader(f"Canopy Health Score: {diag['health_score']} / 100")
+            if "ALERT" in diag["diagnosis"]:
+                st.error(diag["diagnosis"])
+            elif "MODERATE" in diag["diagnosis"]:
+                st.warning(diag["diagnosis"])
+            else:
+                st.success(diag["diagnosis"])
+
+            ac1, ac2 = st.columns(2)
+            ac1.image(ap, caption="Original Plantation / Leaf Image", use_container_width=True)
+            ac2.image(diag["visual_path"], caption="Diagnostic Overlay (Green=Healthy, Yellow=Chlorosis, Magenta=Disease/Blight)", use_container_width=True)
+
+            t1, t2 = st.columns(2)
+            with t1:
+                st.markdown("**Foliage Health & Stress Breakdown**")
+                st.table([{"Condition": k, "Share": v} for k, v in diag["breakdown"].items()])
+            with t2:
+                st.markdown("**Agronomic Spectral Indices**")
+                st.table([{"Index": k, "Value": v} for k, v in diag["indices"].items()])
+
+            if diag["zones"]:
+                st.markdown("**Localized Healthy & Diseased Canopy Zones**")
+                st.table(diag["zones"])
+
+# --- TAB 3: DIRECT LIVE GOOGLE EARTH ENGINE SATELLITE SEARCH ---
 with tab_live:
-    st.subheader("Direct Live Sentinel-1 / Sentinel-2 Satellite Acquisition")
+    st.subheader("Direct Live Sentinel-1 / Sentinel-2 + Plantation & Stress Acquisition")
     col_loc, col_sensor = st.columns([2, 1])
     with col_loc:
         target_place = st.text_input(
-            "Target Place / Coastline / City",
-            value="Visakhapatnam Port, Andhra Pradesh",
-            placeholder="e.g. Visakhapatnam Port, Kakinada Bay, Hussain Sagar Hyderabad"
+            "Target Place / Plantation / City",
+            value="Yanam, Andhra Pradesh",
+            placeholder="e.g. Yanam, Visakhapatnam Port, Konaseema Coconut Plantations"
         )
         c_lat, c_lon, c_rad = st.columns(3)
-        manual_lat = c_lat.number_input("Or Latitude", value=17.6868, format="%.5f")
-        manual_lon = c_lon.number_input("Or Longitude", value=83.2185, format="%.5f")
-        radius_km = c_rad.slider("Radius (km)", min_value=2, max_value=30, value=8)
+        manual_lat = c_lat.number_input("Or Latitude", value=16.7331, format="%.5f")
+        manual_lon = c_lon.number_input("Or Longitude", value=82.2176, format="%.5f")
+        radius_km = c_rad.slider("Radius (km)", min_value=2, max_value=30, value=6)
     with col_sensor:
         sensor_choice = st.selectbox("Satellite Sensor", ["Sentinel-2 Optical", "Sentinel-1 SAR"])
         lookback_days = st.slider("Lookback Window (Days)", min_value=10, max_value=180, value=45)
-        gee_query = st.text_input("Analysis Query", value="Analyze live land-cover, coastline, and urban infrastructure.")
+        gee_query = st.text_input("Analysis Query", value="Analyze live land-cover, plantation vigor, and water boundaries.")
 
-    if st.button("Fetch Live Satellite Pass & Analyze", type="primary"):
+    if st.button("Fetch Live Satellite Pass & Plantation Layers", type="primary"):
         try:
-            with st.spinner("Querying Google Earth Engine catalog and pulling latest overpass..."):
+            with st.spinner("Querying Google Earth Engine catalog and computing multispectral NDVI/NDMI layers..."):
                 coords = resolve_target_coords(place_query=target_place, lat=manual_lat, lon=manual_lon)
                 end_dt = datetime.date.today()
                 start_dt = end_dt - datetime.timedelta(days=lookback_days)
@@ -191,6 +240,12 @@ with tab_live:
                     end_date=end_dt.isoformat(),
                     sensor=sensor_choice,
                     out_path="data/uploads/gee_live_scene.png"
+                )
+                agro_gee = fetch_gee_agronomy_layers(
+                    lat=coords["lat"],
+                    lon=coords["lon"],
+                    radius_km=radius_km,
+                    lookback_days=lookback_days
                 )
                 res = run_agentic_pipeline(gee_query, {"image": feed["image_path"]}, region_hint=coords["place"])
 
@@ -207,14 +262,18 @@ with tab_live:
                     st.subheader("Verified Geolocation (Google Earth Engine CRS)")
                     st.write(f"**Location:** {coords['place']}")
                     st.write(f"**Coordinates:** `{coords['lat']}, {coords['lon']}`  |  **Swath Radius:** `{radius_km} km`")
-                    st.write(f"**Telemetry:** {feed['acquisition_info']}")
+                    st.write(f"**Multispectral Plantation NDVI:** `{agro_gee['mean_ndvi']}`  |  **Canopy Moisture NDMI:** `{agro_gee['mean_ndmi']}`")
                 with g2:
                     st.map(pd.DataFrame({"lat": [coords["lat"]], "lon": [coords["lon"]]}), zoom=11)
 
                 st.divider()
                 c1, c2 = st.columns(2)
                 c1.image(feed["image_path"], caption=f"Live {sensor_choice} Pass", use_container_width=True)
-                c2.image(report["visual_evidence"], caption="Full-Frame Spectral & Structural Segmentation", use_container_width=True)
+                c2.image(report["visual_evidence"], caption="Full-Frame Land-Cover Segmentation", use_container_width=True)
+
+                p1, p2 = st.columns(2)
+                p1.image(agro_gee["ndvi_path"], caption=f"Live Sentinel-2 Plantation NDVI (Mean: {agro_gee['mean_ndvi']})", use_container_width=True)
+                p2.image(agro_gee["stress_path"], caption=f"Live Sentinel-2 Crop Moisture / Disease Stress NDMI (Mean: {agro_gee['mean_ndmi']})", use_container_width=True)
 
                 col_l, col_r = st.columns(2)
                 with col_l:
@@ -227,16 +286,16 @@ with tab_live:
         except Exception as e:
             st.error(f"Google Earth Engine Feed Error: {e}")
 
-# --- TAB 3: CUSTOM REFERENCE TILES ---
+# --- TAB 4: CUSTOM REFERENCE TILES ---
 with tab_tiles:
     st.subheader("Index a Custom Reference Satellite Tile")
     st.write("Save known satellite/aerial tiles with coordinates so future uploads match via CLIP + ORB keypoint homography and auto-query live GEE.")
     tile_file = st.file_uploader("Reference Satellite Image", type=["png", "jpg", "jpeg", "tif", "tiff"], key="ref_tile")
-    place_name = st.text_input("Place / Landmark Name", placeholder="e.g. Visakhapatnam Port, Andhra Pradesh")
+    place_name = st.text_input("Place / Landmark Name", placeholder="e.g. Yanam, Andhra Pradesh")
     c_lat, c_lon = st.columns(2)
-    lat_val = c_lat.number_input("Latitude", value=17.6868, format="%.6f")
-    lon_val = c_lon.number_input("Longitude", value=83.2185, format="%.6f")
-    notes_val = st.text_input("Notes (Optional)", placeholder="e.g. Breakwater harbor and coastal bay")
+    lat_val = c_lat.number_input("Latitude", value=16.7331, format="%.6f")
+    lon_val = c_lon.number_input("Longitude", value=82.2176, format="%.6f")
+    notes_val = st.text_input("Notes (Optional)", placeholder="e.g. Godavari River estuary bend near Yanam")
 
     if st.button("Save & Index Reference Tile"):
         if tile_file and place_name:

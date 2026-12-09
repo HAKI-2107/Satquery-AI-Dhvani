@@ -124,3 +124,61 @@ def fetch_live_sentinel_feed(
         "longitude": lon,
         "acquisition_info": meta_str
     }
+
+def fetch_gee_agronomy_layers(
+    lat: float,
+    lon: float,
+    radius_km: float = 6.0,
+    lookback_days: int = 60,
+    out_ndvi_path: str = "data/uploads/gee_ndvi_plantation.png",
+    out_stress_path: str = "data/uploads/gee_ndmi_stress.png"
+) -> dict:
+    """Fetches true Sentinel-2 multispectral NDVI (Plantation) & NDMI (Moisture/Disease Stress) layers from GEE."""
+    ok, msg = init_gee()
+    if not ok:
+        raise RuntimeError(msg)
+
+    end_dt = datetime.date.today()
+    start_dt = end_dt - datetime.timedelta(days=lookback_days)
+    region = ee.Geometry.Point([lon, lat]).buffer(radius_km * 1000).bounds()
+
+    col = (
+        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        .filterBounds(region)
+        .filterDate(start_dt.isoformat(), end_dt.isoformat())
+        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 25))
+        .sort("CLOUDY_PIXEL_PERCENTAGE")
+    )
+    if col.size().getInfo() == 0:
+        raise ValueError("No low-cloud Sentinel-2 pass available for multispectral agronomy layers.")
+
+    img = col.first()
+    # True Multispectral NDVI = (B8 - B4) / (B8 + B4)
+    ndvi = img.normalizedDifference(["B8", "B4"]).rename("NDVI")
+    # True Multispectral NDMI (Moisture / Canopy Stress) = (B8 - B11) / (B8 + B11)
+    ndmi = img.normalizedDifference(["B8", "B11"]).rename("NDMI")
+
+    ndvi_vis = ndvi.visualize(min=-0.1, max=0.8, palette=["2b5c8f", "d9c59a", "a6d96a", "1a9850", "00441b"])
+    ndmi_vis = ndmi.visualize(min=-0.4, max=0.5, palette=["d73027", "fc8d59", "fee08b", "91bfdb", "4575b4"])
+
+    coords_ring = region.getInfo()["coordinates"]
+    os.makedirs(os.path.dirname(out_ndvi_path), exist_ok=True)
+    with open(out_ndvi_path, "wb") as f:
+        f.write(requests.get(ndvi_vis.getThumbURL({"region": coords_ring, "dimensions": 700, "format": "png"}), timeout=20).content)
+    with open(out_stress_path, "wb") as f:
+        f.write(requests.get(ndmi_vis.getThumbURL({"region": coords_ring, "dimensions": 700, "format": "png"}), timeout=20).content)
+
+    # Compute mean NDVI & NDMI statistics over the swath
+    stats = ndvi.addBands(ndmi).reduceRegion(
+        reducer=ee.Reducer.mean(),
+        geometry=region,
+        scale=30,
+        maxPixels=1e7
+    ).getInfo()
+
+    return {
+        "ndvi_path": out_ndvi_path,
+        "stress_path": out_stress_path,
+        "mean_ndvi": round(float(stats.get("NDVI") or 0.0), 3),
+        "mean_ndmi": round(float(stats.get("NDMI") or 0.0), 3)
+    }
