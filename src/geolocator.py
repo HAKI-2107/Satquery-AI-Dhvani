@@ -4,7 +4,6 @@ import torch
 from PIL import Image
 from geopy.geocoders import Nominatim
 from src.place_index import search_reference_index
-from src.vlm_engine import _is_low_ram_cloud
 
 try:
     import rasterio
@@ -163,15 +162,7 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             "visual_clues": ocr_hit["clues"]
         }
 
-    if _is_low_ram_cloud():
         return {
-            "method": "Metadata & Label Inspector (Cloud Mode)",
-            "identified_place": "Unverified (Upload GeoTIFF, GPS image, or screenshot with map labels)",
-            "latitude": None,
-            "longitude": None,
-            "confidence": "Low",
-            "visual_clues": "No embedded GPS tags or readable map labels were found in this raw image."
-        }
 
     try:
         model, processor = get_clip()
