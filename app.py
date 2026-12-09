@@ -5,7 +5,7 @@ import streamlit as st
 from src.agent import run_agentic_pipeline
 from src.geolocator import add_reference_tile, list_reference_tiles
 from src.gee_feed import resolve_target_coords, fetch_live_sentinel_feed, fetch_gee_agronomy_layers
-from src.landsat_engine import fetch_landsat_c2_analysis, fetch_12month_timeseries, fetch_12month_timeseries
+from src.landsat_engine import fetch_landsat_c2_analysis, fetch_12month_timeseries, detect_climate_anomalies, fetch_12month_timeseries
 from src.sar_engine import fetch_sentinel1_sar_analysis, detect_sar_flood_change
 from src.spectral_engine import analyze_full_change
 from src.agronomy_engine import analyze_plantation_and_disease
@@ -372,6 +372,44 @@ with tab_live:
             st.table(ts_rows)
         except Exception as te:
             st.error(f"Time-Series Aggregation Error: {te}")
+
+    st.divider()
+    st.subheader("5-Year Historical Climate Anomaly Detector (Drought & Heatwave Tracking)")
+    if st.button("Detect Drought & Heatwave Anomalies vs. 5-Year Baseline"):
+        try:
+            with st.spinner("Comparing trailing 12 months against 5-year monthly Sentinel-2 & Landsat baseline..."):
+                an_coords = resolve_target_coords(place_query=target_place, lat=manual_lat, lon=manual_lon)
+                anom_res = detect_climate_anomalies(
+                    lat=an_coords["lat"],
+                    lon=an_coords["lon"],
+                    radius_km=min(radius_km, 8),
+                    baseline_years=5
+                )
+
+            d_cnt = anom_res["drought_months"]
+            h_cnt = anom_res["heatwave_months"]
+            summary_msg = (
+                f"**5-Year Anomaly Summary ({an_coords['place']}):** "
+                f"**{d_cnt}** month(s) with Drought Vegetation Stress (`ΔNDVI ≤ -0.08`)  |  "
+                f"**{h_cnt}** month(s) with Heatwave Thermal Anomaly (`ΔLST ≥ +2.5 °C`)"
+            )
+            if d_cnt > 0 or h_cnt > 0:
+                st.warning(summary_msg)
+            else:
+                st.success(summary_msg)
+
+            df_anom = pd.DataFrame(anom_res["records"]).set_index("Month")
+            ac1, ac2 = st.columns(2)
+            with ac1:
+                st.markdown("**Vegetation Anomaly (ΔNDVI vs. 5-Year Monthly Mean)**")
+                st.bar_chart(df_anom[["NDVI Anomaly"]], color="#1a9850")
+            with ac2:
+                st.markdown("**Thermal Anomaly (ΔLST °C vs. 5-Year Monthly Mean)**")
+                st.bar_chart(df_anom[["LST Anomaly (°C)"]], color="#d73027")
+
+            st.table(anom_res["records"])
+        except Exception as ae:
+            st.error(f"Climate Anomaly Detection Error: {ae}")
 
     st.divider()
     st.subheader("Side-by-Side 12-Month Location Comparison (NDVI & Land Surface Temperature)")

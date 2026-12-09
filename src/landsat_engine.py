@@ -168,3 +168,137 @@ def fetch_12month_timeseries(
         })
 
     return records
+
+def detect_climate_anomalies(
+    lat: float,
+    lon: float,
+    radius_km: float = 5.0,
+    baseline_years: int = 5
+) -> dict:
+    """
+    Compares the trailing 12 months of Sentinel-2 NDVI and Landsat 8/9 LST (°C)
+    against a 5-year historical monthly baseline to detect drought and heatwave anomalies.
+    """
+    ok, msg = init_gee()
+    if not ok:
+        raise RuntimeError(msg)
+
+    region = ee.Geometry.Point([lon, lat]).buffer(radius_km * 1000).bounds()
+    today = datetime.date.today()
+
+    s2_base = (
+        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        .filterBounds(region)
+        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 35))
+    )
+    ls_base = (
+        ee.ImageCollection("LANDSAT/LC08/C02/T1_L2")
+        .merge(ee.ImageCollection("LANDSAT/LC09/C02/T1_L2"))
+        .filterBounds(region)
+        .filter(ee.Filter.lt("CLOUD_COVER", 40))
+        .map(mask_landsat_c2_sr)
+    )
+
+    months = []
+    year, month = today.year, today.month
+    for _ in range(12):
+        start_m = datetime.date(year, month, 1)
+        end_m = datetime.date(year + 1, 1, 1) if month == 12 else datetime.date(year, month + 1, 1)
+        months.append((year, month, start_m.strftime("%Y-%m"), start_m.isoformat(), end_m.isoformat()))
+        month -= 1
+        if month == 0:
+            month = 12
+            year -= 1
+    months.reverse()
+
+    rows = []
+    drought_months = 0
+    heatwave_months = 0
+
+    for yr, mo, label, s_iso, e_iso in months:
+        # 1. Current month NDVI & LST
+        cur_ndvi = None
+        cur_lst = None
+        try:
+            s2_c = s2_base.filterDate(s_iso, e_iso)
+            if s2_c.size().getInfo() > 0:
+                val = s2_c.median().normalizedDifference(["B8", "B4"]).rename("NDVI").reduceRegion(
+                    reducer=ee.Reducer.mean(), geometry=region, scale=30, maxPixels=1e7
+                ).getInfo().get("NDVI")
+                if val is not None:
+                    cur_ndvi = round(float(val), 3)
+        except Exception:
+            pass
+
+        try:
+            ls_c = ls_base.filterDate(s_iso, e_iso)
+            if ls_c.size().getInfo() > 0:
+                val = ls_c.select("LST_C").median().reduceRegion(
+                    reducer=ee.Reducer.mean(), geometry=region, scale=60, maxPixels=1e7
+                ).getInfo().get("LST_C")
+                if val is not None:
+                    cur_lst = round(float(val), 1)
+        except Exception:
+            pass
+
+        # 2. 5-Year Historical Baseline for the same calendar month (yr - baseline_years to yr - 1)
+        base_start = f"{yr - baseline_years}-01-01"
+        base_end = f"{yr}-01-01"
+        base_ndvi = None
+        base_lst = None
+
+        try:
+            s2_hist = s2_base.filterDate(base_start, base_end).filter(ee.Filter.calendarRange(mo, mo, "month"))
+            if s2_hist.size().getInfo() > 0:
+                val = s2_hist.median().normalizedDifference(["B8", "B4"]).rename("NDVI").reduceRegion(
+                    reducer=ee.Reducer.mean(), geometry=region, scale=30, maxPixels=1e7
+                ).getInfo().get("NDVI")
+                if val is not None:
+                    base_ndvi = round(float(val), 3)
+        except Exception:
+            pass
+
+        try:
+            ls_hist = ls_base.filterDate(base_start, base_end).filter(ee.Filter.calendarRange(mo, mo, "month"))
+            if ls_hist.size().getInfo() > 0:
+                val = ls_hist.select("LST_C").median().reduceRegion(
+                    reducer=ee.Reducer.mean(), geometry=region, scale=60, maxPixels=1e7
+                ).getInfo().get("LST_C")
+                if val is not None:
+                    base_lst = round(float(val), 1)
+        except Exception:
+            pass
+
+        ndvi_anom = round(cur_ndvi - base_ndvi, 3) if (cur_ndvi is not None and base_ndvi is not None) else None
+        lst_anom = round(cur_lst - base_lst, 1) if (cur_lst is not None and base_lst is not None) else None
+
+        flags = []
+        if ndvi_anom is not None and ndvi_anom <= -0.08:
+            flags.append("Drought Stress")
+            drought_months += 1
+        elif ndvi_anom is not None and ndvi_anom >= 0.08:
+            flags.append("Above-Normal Greenness")
+
+        if lst_anom is not None and lst_anom >= 2.5:
+            flags.append("Heatwave Anomaly")
+            heatwave_months += 1
+        elif lst_anom is not None and lst_anom <= -2.5:
+            flags.append("Cool Anomaly")
+
+        rows.append({
+            "Month": label,
+            "Current NDVI": cur_ndvi,
+            "5-Yr Baseline NDVI": base_ndvi,
+            "NDVI Anomaly": ndvi_anom,
+            "Current LST (°C)": cur_lst,
+            "5-Yr Baseline LST (°C)": base_lst,
+            "LST Anomaly (°C)": lst_anom,
+            "Status": ", ".join(flags) if flags else "Normal"
+        })
+
+    return {
+        "records": rows,
+        "drought_months": drought_months,
+        "heatwave_months": heatwave_months,
+        "baseline_years": baseline_years
+    }
