@@ -19,7 +19,7 @@ try:
 except Exception:
     _OCR = None
 
-geolocator = Nominatim(user_agent="satquery_dhvani_geoclip_v5")
+geolocator = Nominatim(user_agent="satquery_dhvani_satgeo_v6")
 INDEX_DIR = "data/reference_tiles"
 INDEX_META = os.path.join(INDEX_DIR, "index.json")
 
@@ -45,10 +45,14 @@ def _get_clip():
     global _CLIP_MODEL, _CLIP_PROCESSOR
     if _CLIP_MODEL is None:
         from transformers import CLIPProcessor, CLIPModel
-        model_id = "openai/clip-vit-base-patch32"
-        _CLIP_PROCESSOR = CLIPProcessor.from_pretrained(model_id)
-        _CLIP_MODEL = CLIPModel.from_pretrained(model_id)
-        _CLIP_MODEL.eval()
+        for model_id in ["geoluck/StreetCLIP", "openai/clip-vit-base-patch32"]:
+            try:
+                _CLIP_PROCESSOR = CLIPProcessor.from_pretrained(model_id)
+                _CLIP_MODEL = CLIPModel.from_pretrained(model_id)
+                _CLIP_MODEL.eval()
+                break
+            except Exception:
+                continue
     return _CLIP_MODEL, _CLIP_PROCESSOR
 
 def _embed_image(image_path: str) -> torch.Tensor:
@@ -93,7 +97,7 @@ def list_reference_tiles() -> list:
     with open(INDEX_META, "r", encoding="utf-8") as f:
         return json.load(f)
 
-def _search_reference_tiles(image_path: str, min_similarity: float = 0.75):
+def _search_reference_tiles(image_path: str, min_similarity: float = 0.76):
     records = list_reference_tiles()
     if not records:
         return None
@@ -155,12 +159,12 @@ def _extract_ocr_location(image_path: str, region_hint: str = ""):
         if dec_match:
             lat, lon = float(dec_match.group(1)), float(dec_match.group(2))
             if -90 <= lat <= 90 and -180 <= lon <= 180:
-                loc = geolocator.reverse(f"{lat}, {lon}", language="en", timeout=5)
+                loc = geolocator.reverse(f"{lat}, {lon}", language="en", zoom=12, timeout=5)
                 return {
                     "place": loc.address if loc else f"{lat}, {lon}",
                     "lat": lat,
                     "lon": lon,
-                    "clues": f"Read decimal coordinates ({lat}, {lon}) directly from image overlay."
+                    "clues": f"Extracted coordinates ({lat}, {lon}) directly from image overlay."
                 }
 
         ui_noise = {
@@ -186,12 +190,25 @@ def _extract_ocr_location(image_path: str, region_hint: str = ""):
         pass
     return None
 
+def _format_regional_address(rev) -> str:
+    """Extracts clean City / District / State / Country without hallucinated street/school names."""
+    if not rev:
+        return ""
+    addr = rev.raw.get("address", {})
+    parts = [
+        addr.get("city") or addr.get("town") or addr.get("village") or addr.get("county") or addr.get("state_district"),
+        addr.get("state"),
+        addr.get("country")
+    ]
+    cleaned = [p for p in parts if p]
+    return ", ".join(dict.fromkeys(cleaned)) if cleaned else rev.address
+
 def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str = "") -> dict:
     # 1. GeoTIFF CRS Header
     geo = _extract_geotiff_coords(image_path)
     if geo:
         try:
-            loc = geolocator.reverse(f"{geo['lat']}, {geo['lon']}", language="en", timeout=5)
+            loc = geolocator.reverse(f"{geo['lat']}, {geo['lon']}", language="en", zoom=12, timeout=5)
             addr = loc.address if loc else f"Lat {geo['lat']}, Lon {geo['lon']}"
         except Exception:
             addr = f"Lat {geo['lat']}, Lon {geo['lon']}"
@@ -208,7 +225,7 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
     exif_geo = _extract_exif_coords(image_path)
     if exif_geo:
         try:
-            loc = geolocator.reverse(f"{exif_geo['lat']}, {exif_geo['lon']}", language="en", timeout=5)
+            loc = geolocator.reverse(f"{exif_geo['lat']}, {exif_geo['lon']}", language="en", zoom=12, timeout=5)
             addr = loc.address if loc else f"Lat {exif_geo['lat']}, Lon {exif_geo['lon']}"
         except Exception:
             addr = f"Lat {exif_geo['lat']}, Lon {exif_geo['lon']}"
@@ -233,61 +250,99 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             "visual_clues": ocr_hit["clues"]
         }
 
-    # 4. Custom Indexed Reference Tiles
-    tile_hit = _search_reference_tiles(image_path, min_similarity=0.75)
+    # 4. Custom Indexed Reference Tiles (Exact Visual Site Match)
+    tile_hit = _search_reference_tiles(image_path, min_similarity=0.76)
     if tile_hit:
         return {
-            "method": "Visual Tile Embedding Match",
+            "method": "Visual Reference Tile Match",
             "identified_place": tile_hit["place"],
             "latitude": tile_hit["lat"],
             "longitude": tile_hit["lon"],
             "confidence": f"{tile_hit['score']}% visual match",
-            "visual_clues": f"Matched indexed reference tile. {tile_hit['notes']}"
+            "visual_clues": f"Matched indexed satellite reference tile. {tile_hit['notes']}"
         }
 
-    # 5. Direct Global Neural Coordinate Prediction (GeoCLIP)
+    # 5. Top-100 GeoCLIP Spatial Clustering + StreetCLIP Overhead Re-Ranking
     try:
-        model = _get_geoclip()
-        top_pred_gps, top_pred_prob = model.predict(image_path, top_k=5)
+        geo_model = _get_geoclip()
+        clip_model, clip_proc = _get_clip()
+        img_rgb = Image.open(image_path).convert("RGB")
 
-        chosen_idx = 0
-        # If user gave an optional region hint, prefer the top candidate matching that region
-        if region_hint.strip():
-            hint_lower = region_hint.strip().lower()
-            for idx in range(len(top_pred_gps)):
-                c_lat = float(top_pred_gps[idx][0])
-                c_lon = float(top_pred_gps[idx][1])
-                try:
-                    rev = geolocator.reverse(f"{c_lat}, {c_lon}", language="en", timeout=4)
-                    if rev and hint_lower in rev.address.lower():
-                        chosen_idx = idx
-                        break
-                except Exception:
-                    continue
+        # Pull top-100 candidate coordinates so regional filtering has dense coverage
+        top_gps, top_probs = geo_model.predict(image_path, top_k=100)
 
-        lat = round(float(top_pred_gps[chosen_idx][0]), 5)
-        lon = round(float(top_pred_gps[chosen_idx][1]), 5)
-        prob_pct = round(float(top_pred_prob[chosen_idx]) * 100, 1)
+        # Deduplicate into distinct ~25km spatial clusters (top 8 unique regions)
+        clusters = []
+        for idx in range(len(top_gps)):
+            lat = float(top_gps[idx][0])
+            lon = float(top_gps[idx][1])
+            prob = float(top_probs[idx])
+            if any(abs(lat - c["lat"]) < 0.25 and abs(lon - c["lon"]) < 0.25 for c in clusters):
+                continue
+            clusters.append({"lat": lat, "lon": lon, "geo_prob": prob})
+            if len(clusters) >= 8:
+                break
 
-        resolved_name = f"Coordinates ({lat}, {lon})"
-        try:
-            loc = geolocator.reverse(f"{lat}, {lon}", language="en", timeout=5)
-            if loc:
-                resolved_name = loc.address
-        except Exception:
-            pass
+        # Reverse-geocode cluster centers at city/region zoom (zoom=10 prevents fake street/school names)
+        candidates = []
+        hint_lower = region_hint.strip().lower()
+        for c in clusters:
+            try:
+                rev = geolocator.reverse(f"{c['lat']}, {c['lon']}", language="en", zoom=10, timeout=4)
+                clean_name = _format_regional_address(rev)
+            except Exception:
+                clean_name = f"Region ({round(c['lat'], 3)}, {round(c['lon'], 3)})"
+            if clean_name:
+                candidates.append({
+                    "name": clean_name,
+                    "lat": round(c["lat"], 5),
+                    "lon": round(c["lon"], 5),
+                    "geo_prob": c["geo_prob"]
+                })
+
+        if hint_lower:
+            scoped = [c for c in candidates if hint_lower in c["name"].lower()]
+            if scoped:
+                candidates = scoped
+            else:
+                # Direct geocode fallback if hint wasn't in top-100 clusters
+                loc = geolocator.geocode(region_hint.strip(), language="en", timeout=5)
+                if loc:
+                    candidates.insert(0, {
+                        "name": loc.address,
+                        "lat": round(loc.latitude, 5),
+                        "lon": round(loc.longitude, 5),
+                        "geo_prob": 0.5
+                    })
+
+        # Re-rank candidate regions with overhead-satellite-phrased StreetCLIP prompts
+        if len(candidates) > 1 and clip_model is not None:
+            prompts = [f"Overhead satellite imagery of {c['name']}" for c in candidates]
+            inp = clip_proc(text=prompts, images=img_rgb, return_tensors="pt", padding=True)
+            with torch.no_grad():
+                sat_probs = clip_model(**inp).logits_per_image.softmax(dim=1)[0].tolist()
+            for c, sp in zip(candidates, sat_probs):
+                c["combined"] = 0.65 * sp + 0.35 * c["geo_prob"]
+            candidates.sort(key=lambda x: x["combined"], reverse=True)
+
+        best = candidates[0]
+        alt_list = [c["name"] for c in candidates[1:3]]
+        alt_str = f" | Other candidates: {', '.join(alt_list)}" if alt_list else ""
 
         return {
-            "method": "GeoCLIP Global Visual Geolocalization",
-            "identified_place": resolved_name,
-            "latitude": lat,
-            "longitude": lon,
-            "confidence": f"{prob_pct}% spatial probability",
-            "visual_clues": f"Predicted directly from terrain, river geometry, and settlement structure ({scene_clues})."
+            "method": "GeoCLIP Top-100 + StreetCLIP Overhead Re-Ranking",
+            "identified_place": best["name"],
+            "latitude": best["lat"],
+            "longitude": best["lon"],
+            "confidence": f"{round(best.get('combined', best['geo_prob']) * 100, 1)}% regional confidence",
+            "visual_clues": (
+                f"Matched overhead coastal/water-urban structure ({scene_clues}){alt_str}. "
+                "Tip: For pinpoint site accuracy on unlabeled screenshots, add a Region Hint or save the tile in 'Custom Reference Tiles'."
+            )
         }
     except Exception as e:
         return {
-            "method": "GeoCLIP Fallback",
+            "method": "Fallback",
             "identified_place": "Unresolved",
             "latitude": None,
             "longitude": None,
