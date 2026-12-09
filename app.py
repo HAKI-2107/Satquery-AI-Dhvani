@@ -12,39 +12,83 @@ init_world_database()
 st.title("SATQUERY-AI by DHVANI")
 st.caption("Explore satellite scenes, spot changes, and identify places.")
 
-st.sidebar.header("1. Upload Imagery")
-mode = st.sidebar.radio(
-    "Analysis Mode",
-    ["Observe Image & Find Place", "Compare Two Dates (What Changed)", "Cross-Modal SAR + Optical"]
-)
+SAMPLES = {
+    "Kathmandu Valley, Nepal (Scene & Place Finder)": {
+        "mode": "Observe Image & Find Place",
+        "prompt": "Describe every landmark in this image and identify where this place is located.",
+        "inputs": {"image": "sample_pack/Kathmandu_Valley_Nepal.png"}
+    },
+    "Hussain Sagar, Hyderabad (Urban & Water Scene)": {
+        "mode": "Observe Image & Find Place",
+        "prompt": "What is observed across this urban lake and road network?",
+        "inputs": {"image": "sample_pack/Hussain_Sagar_Hyderabad.png"}
+    },
+    "Urban Expansion 2021 vs 2026 (Change Detection)": {
+        "mode": "Compare Two Dates (What Changed)",
+        "prompt": "What changed between the 2021 and 2026 satellite images?",
+        "inputs": {
+            "before": "sample_pack/Urban_Change_Before_2021.png",
+            "after": "sample_pack/Urban_Change_After_2026.png"
+        }
+    }
+}
+
+st.sidebar.header("1. Choose Input Source")
+input_source = st.sidebar.radio("Source", ["Try 1-Click Sample Gallery", "Upload Your Own Image"])
 
 inputs = {}
+default_q = "Describe every landmark in this image in detail and identify where this place is located."
 os.makedirs("data/uploads", exist_ok=True)
 os.makedirs(REF_DIR, exist_ok=True)
 
-if mode == "Observe Image & Find Place":
-    default_q = "Describe every landmark in this image in detail and identify where this place is located."
-    f = st.sidebar.file_uploader("Upload Satellite / Aerial / Landmark Image", type=["tif", "tiff", "png", "jpg", "jpeg"])
-    if f:
-        p = f"data/uploads/{f.name}"
-        open(p, "wb").write(f.read())
-        inputs["image"] = p
-elif mode == "Compare Two Dates (What Changed)":
-    default_q = "What changed between these two dates?"
-    f1 = st.sidebar.file_uploader("Earlier Image (Before)", type=["tif", "tiff", "png", "jpg", "jpeg"])
-    f2 = st.sidebar.file_uploader("Newer Image (After)", type=["tif", "tiff", "png", "jpg", "jpeg"])
-    if f1 and f2:
-        inputs["before"], inputs["after"] = f"data/uploads/{f1.name}", f"data/uploads/{f2.name}"
-        open(inputs["before"], "wb").write(f1.read())
-        open(inputs["after"], "wb").write(f2.read())
+if input_source == "Try 1-Click Sample Gallery":
+    chosen_sample = st.sidebar.selectbox("Select Sample Scene", list(SAMPLES.keys()))
+    sample_cfg = SAMPLES[chosen_sample]
+    inputs = sample_cfg["inputs"]
+    default_q = sample_cfg["prompt"]
+
+    if "image" in inputs and os.path.exists(inputs["image"]):
+        st.sidebar.image(inputs["image"], caption="Selected Sample Preview", use_container_width=True)
+    elif "before" in inputs and os.path.exists(inputs["before"]):
+        st.sidebar.image([inputs["before"], inputs["after"]], caption=["Before (2021)", "After (2026)"], width=130)
 else:
-    default_q = "What is observed across Optical and SAR imagery?"
-    f1 = st.sidebar.file_uploader("Optical Image", type=["tif", "tiff", "png", "jpg", "jpeg"])
-    f2 = st.sidebar.file_uploader("Co-Registered SAR Image", type=["tif", "tiff", "png", "jpg", "jpeg"])
-    if f1 and f2:
-        inputs["optical"], inputs["sar"] = f"data/uploads/{f1.name}", f"data/uploads/{f2.name}"
-        open(inputs["optical"], "wb").write(f1.read())
-        open(inputs["sar"], "wb").write(f2.read())
+    mode = st.sidebar.radio(
+        "Analysis Mode",
+        ["Observe Image & Find Place", "Compare Two Dates (What Changed)", "Cross-Modal SAR + Optical"]
+    )
+    if mode == "Observe Image & Find Place":
+        f = st.sidebar.file_uploader("Upload Satellite / Aerial / Landmark Image", type=["tif", "tiff", "png", "jpg", "jpeg"])
+        if f:
+            p = f"data/uploads/{f.name}"
+            open(p, "wb").write(f.read())
+            inputs["image"] = p
+    elif mode == "Compare Two Dates (What Changed)":
+        default_q = "What changed between these two dates?"
+        f1 = st.sidebar.file_uploader("Earlier Image (Before)", type=["tif", "tiff", "png", "jpg", "jpeg"])
+        f2 = st.sidebar.file_uploader("Newer Image (After)", type=["tif", "tiff", "png", "jpg", "jpeg"])
+        if f1 and f2:
+            inputs["before"], inputs["after"] = f"data/uploads/{f1.name}", f"data/uploads/{f2.name}"
+            open(inputs["before"], "wb").write(f1.read())
+            open(inputs["after"], "wb").write(f2.read())
+    else:
+        default_q = "What is observed across Optical and SAR imagery?"
+        f1 = st.sidebar.file_uploader("Optical Image", type=["tif", "tiff", "png", "jpg", "jpeg"])
+        f2 = st.sidebar.file_uploader("Co-Registered SAR Image", type=["tif", "tiff", "png", "jpg", "jpeg"])
+        if f1 and f2:
+            inputs["optical"], inputs["sar"] = f"data/uploads/{f1.name}", f"data/uploads/{f2.name}"
+            open(inputs["optical"], "wb").write(f1.read())
+            open(inputs["sar"], "wb").write(f2.read())
+
+# Downloadable Sample Pack Zip in Sidebar
+zip_file = "sample_pack/SatQuery_Sample_Pack.zip"
+if os.path.exists(zip_file):
+    with open(zip_file, "rb") as zf:
+        st.sidebar.download_button(
+            label="Download Sample Image Pack (.zip)",
+            data=zf.read(),
+            file_name="SatQuery_Sample_Pack.zip",
+            mime="application/zip"
+        )
 
 st.sidebar.header("2. Custom Reference Tiles")
 with st.sidebar.expander("Add Custom Reference Image to Index"):
@@ -62,7 +106,7 @@ prompt = st.text_input("Ask a question about the scene:", value=default_q)
 
 if st.button("Analyze Image", type="primary"):
     if not inputs:
-        st.warning("Please upload your image(s) in the left sidebar first.")
+        st.warning("Please select a sample or upload your image(s) in the left sidebar first.")
     else:
         with st.spinner("Getting info from the image..."):
             res = run_agentic_pipeline(prompt, inputs)
@@ -76,11 +120,9 @@ if st.button("Analyze Image", type="primary"):
             task = res["auditable_trace"]["selected_task"]
 
             st.divider()
-            # --- 1. MULTI-SENTENCE LANDMARK & SCENE NARRATIVE ---
             st.subheader("Landmark & Scene Description")
             st.info(report["headline"])
 
-            # --- 2. RAVEN-STYLE GEOLOCATION & WORLDWIDE GAZETTEER INTELLIGENCE ---
             st.subheader("Identified Place & Worldwide Database Intelligence")
             g1, g2 = st.columns([2, 1])
             with g1:
@@ -103,7 +145,6 @@ if st.button("Analyze Image", type="primary"):
 
             st.divider()
 
-            # --- 3. VISUAL COMPARISON ---
             if task == "bitemporal_change":
                 st.subheader("Visual Comparison (Before vs. After)")
                 c1, c2, c3 = st.columns(3)
@@ -117,7 +158,6 @@ if st.button("Analyze Image", type="primary"):
                 c1.image(orig_img, caption="Uploaded Image", use_container_width=True)
                 c2.image(report["visual_evidence"], caption="Full-Frame Terrain & Feature Overlay", use_container_width=True)
 
-            # --- 4. OPTIONAL TECHNICAL NUMBERS & JUDGE AUDIT TRACE ---
             with st.expander("Detailed Measurements & Pixel Percentages (Optional)"):
                 if task == "bitemporal_change":
                     st.write(f"**Total Surface Area Changed:** {metrics.get('changed_pct')}%")
