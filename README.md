@@ -1,3 +1,14 @@
+---
+title: SATQUERY-AI by DHVANI
+emoji: 🛰️
+colorFrom: blue
+colorTo: green
+sdk: streamlit
+sdk_version: 1.38.0
+app_file: app.py
+pinned: false
+---
+
 # SATQUERY-AI by DHVANI
 
 [![Live Streamlit App](https://img.shields.io/badge/Streamlit-Live%20Demo-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://satquery-ai-dhvani-2026.streamlit.app/)
