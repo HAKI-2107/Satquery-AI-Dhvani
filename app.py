@@ -5,6 +5,7 @@ import streamlit as st
 from src.agent import run_agentic_pipeline
 from src.geolocator import add_reference_tile, list_reference_tiles
 from src.gee_feed import resolve_target_coords, fetch_live_sentinel_feed, fetch_gee_agronomy_layers
+from src.landsat_engine import fetch_landsat_c2_analysis
 from src.spectral_engine import analyze_full_change
 from src.agronomy_engine import analyze_plantation_and_disease
 
@@ -222,7 +223,7 @@ with tab_live:
         manual_lon = c_lon.number_input("Or Longitude", value=82.2176, format="%.5f")
         radius_km = c_rad.slider("Radius (km)", min_value=2, max_value=30, value=6)
     with col_sensor:
-        sensor_choice = st.selectbox("Satellite Sensor", ["Sentinel-2 Optical", "Sentinel-1 SAR"])
+        sensor_choice = st.selectbox("Satellite Sensor", ["Sentinel-2 Optical", "Sentinel-1 SAR", "Landsat 8/9 Collection 2 (Thermal + SR)"])
         lookback_days = st.slider("Lookback Window (Days)", min_value=10, max_value=180, value=45)
         gee_query = st.text_input("Analysis Query", value="Analyze live land-cover, plantation vigor, and water boundaries.")
 
@@ -232,15 +233,31 @@ with tab_live:
                 coords = resolve_target_coords(place_query=target_place, lat=manual_lat, lon=manual_lon)
                 end_dt = datetime.date.today()
                 start_dt = end_dt - datetime.timedelta(days=lookback_days)
-                feed = fetch_live_sentinel_feed(
-                    lat=coords["lat"],
-                    lon=coords["lon"],
-                    radius_km=radius_km,
-                    start_date=start_dt.isoformat(),
-                    end_date=end_dt.isoformat(),
-                    sensor=sensor_choice,
-                    out_path="data/uploads/gee_live_scene.png"
-                )
+                if sensor_choice.startswith("Landsat"):
+                    ls = fetch_landsat_c2_analysis(
+                        lat=coords["lat"],
+                        lon=coords["lon"],
+                        radius_km=radius_km,
+                        lookback_days=lookback_days,
+                        out_rgb_path="data/uploads/gee_live_scene.png"
+                    )
+                    feed = {
+                        "image_path": ls["rgb_path"],
+                        "latitude": coords["lat"],
+                        "longitude": coords["lon"],
+                        "acquisition_info": f"Landsat 8/9 C2 T1_L2 (QA_PIXEL Cloud-Masked) | Scenes: {ls['scene_count']} | Mean Surface Temp: {ls['mean_lst_c']} °C | NDVI: {ls['mean_ndvi']} | NDBI: {ls['mean_ndbi']}"
+                    }
+                    st.image(ls["lst_path"], caption=f"Landsat 8/9 Land Surface Temperature Map (Mean: {ls['mean_lst_c']} °C)", width=550)
+                else:
+                    feed = fetch_live_sentinel_feed(
+                        lat=coords["lat"],
+                        lon=coords["lon"],
+                        radius_km=radius_km,
+                        start_date=start_dt.isoformat(),
+                        end_date=end_dt.isoformat(),
+                        sensor=sensor_choice,
+                        out_path="data/uploads/gee_live_scene.png"
+                    )
                 agro_gee = fetch_gee_agronomy_layers(
                     lat=coords["lat"],
                     lon=coords["lon"],
