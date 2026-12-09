@@ -262,7 +262,7 @@ def _hierarchical_geonames_search(image_path: str, scene_clues: str, region_hint
             [name for _, name in major_countries],
             f"Overhead satellite imagery of {terrain_phrase}"
         )
-        top_country_names = {name for name, _ in ranked_countries[:2]}
+        top_country_names = {name for name, _ in ranked_countries[:5]}
         matched_country_codes = [code for code, info in countries.items() if info["name"] in top_country_names]
 
     # Stage 2: Pull real cities in matched countries (and filter by admin/state hint if given)
@@ -273,7 +273,7 @@ def _hierarchical_geonames_search(image_path: str, scene_clues: str, region_hint
     ]
     # Sort by population and take top 45 cities so CLIP scores rapidly in <0.5s
     candidate_cities.sort(key=lambda x: x.get("population", 0), reverse=True)
-    candidate_cities = candidate_cities[:45]
+    candidate_cities = candidate_cities[:90]
 
     if not candidate_cities:
         return None
