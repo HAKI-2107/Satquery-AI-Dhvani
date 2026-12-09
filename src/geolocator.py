@@ -1,6 +1,8 @@
 import os
 import re
+import json
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from geopy.geocoders import Nominatim
 
@@ -17,26 +19,9 @@ try:
 except Exception:
     _OCR = None
 
-geolocator = Nominatim(user_agent="satquery_dhvani_precision_geo")
-
-SCENE_PROFILES = [
-    ("Hussain Sagar, Hyderabad, Telangana", "Telangana", "aerial satellite view of a large lake surrounded by dense city roads and railway tracks in Hyderabad"),
-    ("Durgam Cheruvu & HITEC City, Hyderabad, Telangana", "Telangana", "satellite view of modern high-rise IT buildings, flyovers, and a small lake in Hyderabad"),
-    ("Osman Sagar Reservoir, Hyderabad, Telangana", "Telangana", "satellite image of a large dam and water reservoir surrounded by green hills and villages"),
-    ("Himayat Sagar Reservoir, Hyderabad, Telangana", "Telangana", "satellite image of a wide reservoir dam next to an outer ring road highway"),
-    ("Shamshabad Airport (RGIA), Hyderabad, Telangana", "Telangana", "aerial satellite view of long parallel airport runways, taxiways, and terminal buildings"),
-    ("Charminar & Old City Musi River, Hyderabad, Telangana", "Telangana", "dense historic urban grid beside a narrow river channel with bridges"),
-    ("Outer Ring Road Interchange, Hyderabad, Telangana", "Telangana", "multi-level cloverleaf highway interchange surrounded by semi-arid plots and urban sprawl"),
-    ("Visakhapatnam Port & Coast, Andhra Pradesh", "Andhra Pradesh", "aerial satellite view of a coastal seaport, breakwaters, ships, and coastal hills"),
-    ("Mumbai Harbor & Coastline, Maharashtra", "Maharashtra", "densely built coastal peninsula city with harbor docks and curved seafront"),
-    ("Bengaluru Urban & Lakes, Karnataka", "Karnataka", "dense urban neighborhood grid with ring roads and green-tinted urban lakes"),
-    ("Chennai Port & Marina Coast, Tamil Nadu", "Tamil Nadu", "straight sandy coastline next to harbor breakwaters and dense city grid"),
-    ("New Delhi & Yamuna River, Delhi", "Delhi", "wide green avenues, radial roundabouts, and a river flowing past dense urban blocks"),
-    ("Kolkata & Hooghly River, West Bengal", "West Bengal", "wide river with steel bridges cutting through dense urban neighborhoods"),
-    ("Sundarbans Delta, West Bengal", "West Bengal", "intricate branching river channels through dense green mangrove forest"),
-    ("Thar Desert, Rajasthan", "Rajasthan", "arid sandy desert dunes and sparse dry terrain"),
-    ("Agricultural Canal Grid, Punjab", "Punjab", "rectangular green and brown agricultural crop fields divided by straight irrigation canals"),
-]
+geolocator = Nominatim(user_agent="satquery_dhvani_geo_v2")
+INDEX_DIR = "data/reference_tiles"
+INDEX_META = os.path.join(INDEX_DIR, "index.json")
 
 _CLIP_MODEL = None
 _CLIP_PROCESSOR = None
@@ -45,15 +30,75 @@ def _get_clip():
     global _CLIP_MODEL, _CLIP_PROCESSOR
     if _CLIP_MODEL is None:
         from transformers import CLIPProcessor, CLIPModel
-        for model_id in ["geoluck/StreetCLIP", "openai/clip-vit-base-patch32"]:
-            try:
-                _CLIP_PROCESSOR = CLIPProcessor.from_pretrained(model_id)
-                _CLIP_MODEL = CLIPModel.from_pretrained(model_id)
-                _CLIP_MODEL.eval()
-                break
-            except Exception:
-                continue
+        model_id = "openai/clip-vit-base-patch32"
+        _CLIP_PROCESSOR = CLIPProcessor.from_pretrained(model_id)
+        _CLIP_MODEL = CLIPModel.from_pretrained(model_id)
+        _CLIP_MODEL.eval()
     return _CLIP_MODEL, _CLIP_PROCESSOR
+
+def _embed_image(image_path: str) -> torch.Tensor:
+    model, processor = _get_clip()
+    img = Image.open(image_path).convert("RGB")
+    inputs = processor(images=img, return_tensors="pt")
+    with torch.no_grad():
+        feats = model.get_image_features(**inputs)
+        return F.normalize(feats, dim=-1)
+
+def add_reference_tile(image_path: str, place_name: str, lat: float, lon: float, notes: str = "") -> dict:
+    """Indexes a known satellite/aerial reference tile for visual image-to-image matching."""
+    os.makedirs(INDEX_DIR, exist_ok=True)
+    records = []
+    if os.path.exists(INDEX_META):
+        with open(INDEX_META, "r", encoding="utf-8") as f:
+            records = json.load(f)
+
+    tile_id = f"tile_{len(records) + 1:04d}.png"
+    saved_path = os.path.join(INDEX_DIR, tile_id)
+    Image.open(image_path).convert("RGB").save(saved_path)
+
+    emb = _embed_image(saved_path).squeeze(0).tolist()
+    entry = {
+        "tile_id": tile_id,
+        "path": saved_path,
+        "place_name": place_name,
+        "lat": float(lat),
+        "lon": float(lon),
+        "notes": notes,
+        "embedding": emb
+    }
+    records.append(entry)
+    with open(INDEX_META, "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2)
+    return entry
+
+def _search_reference_tiles(image_path: str, min_similarity: float = 0.78):
+    if not os.path.exists(INDEX_META):
+        return None
+    with open(INDEX_META, "r", encoding="utf-8") as f:
+        records = json.load(f)
+    if not records:
+        return None
+
+    query_emb = _embed_image(image_path)
+    best_score = -1.0
+    best_rec = None
+
+    for rec in records:
+        ref_emb = torch.tensor(rec["embedding"], dtype=torch.float32).unsqueeze(0)
+        sim = float(torch.matmul(query_emb, ref_emb.T).item())
+        if sim > best_score:
+            best_score = sim
+            best_rec = rec
+
+    if best_rec and best_score >= min_similarity:
+        return {
+            "place": best_rec["place_name"],
+            "lat": best_rec["lat"],
+            "lon": best_rec["lon"],
+            "score": round(best_score * 100, 1),
+            "notes": best_rec.get("notes", "")
+        }
+    return None
 
 def _extract_geotiff_coords(image_path: str):
     if not HAS_RASTERIO or not image_path.lower().endswith((".tif", ".tiff")):
@@ -89,23 +134,32 @@ def _extract_ocr_location(image_path: str, region_hint: str = ""):
         result, _ = _OCR(image_path)
         if not result:
             return None
-        texts = [item[1].strip() for item in result if item[2] > 0.65 and len(item[1].strip()) >= 3]
+        texts = [item[1].strip() for item in result if item[2] > 0.72 and len(item[1].strip()) >= 3]
         joined = " | ".join(texts)
 
-        coord_match = re.search(r"(-?\d{1,2}\.\d{3,})[,\s]+(-?\d{1,3}\.\d{3,})", joined)
-        if coord_match:
-            lat, lon = float(coord_match.group(1)), float(coord_match.group(2))
+        # 1. Decimal coordinates (e.g., 17.4239, 78.4738)
+        dec_match = re.search(r"(-?\d{1,2}\.\d{4,})[,\s]+(-?\d{1,3}\.\d{4,})", joined)
+        if dec_match:
+            lat, lon = float(dec_match.group(1)), float(dec_match.group(2))
             if -90 <= lat <= 90 and -180 <= lon <= 180:
                 loc = geolocator.reverse(f"{lat}, {lon}", language="en", timeout=5)
                 return {
                     "place": loc.address if loc else f"{lat}, {lon}",
                     "lat": lat,
                     "lon": lon,
-                    "clues": f"Extracted printed coordinates ({lat}, {lon}) from image overlay."
+                    "clues": f"Read decimal coordinates ({lat}, {lon}) directly from image overlay."
                 }
 
-        ignore = {"google", "earth", "maps", "imagery", "maxar", "airbus", "cnrs", "data", "map", "satellite", "2024", "2025", "2026"}
-        candidates = [t for t in texts if t.lower() not in ignore and not t.isdigit()]
+        # 2. Filter map UI boilerplate and geocode clean landmark/road labels
+        ui_noise = {
+            "google", "earth", "maps", "imagery", "maxar", "airbus", "cnrs", "landsat",
+            "copernicus", "data", "map", "satellite", "terrain", "layers", "camera",
+            "2023", "2024", "2025", "2026", "100%", "km", "mi", "ft"
+        }
+        candidates = [
+            t for t in texts
+            if t.lower() not in ui_noise and not re.fullmatch(r"[\d\W]+", t) and len(t) >= 4
+        ]
         for label in candidates[:4]:
             query = f"{label}, {region_hint}" if region_hint else label
             loc = geolocator.geocode(query, language="en", timeout=4)
@@ -114,13 +168,14 @@ def _extract_ocr_location(image_path: str, region_hint: str = ""):
                     "place": loc.address,
                     "lat": round(loc.latitude, 5),
                     "lon": round(loc.longitude, 5),
-                    "clues": f"Detected map/label text '{label}' inside the image and verified via OpenStreetMap."
+                    "clues": f"Detected map label '{label}' and verified via OpenStreetMap."
                 }
     except Exception:
         pass
     return None
 
 def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str = "") -> dict:
+    # Tier 1: GeoTIFF CRS Header
     geo = _extract_geotiff_coords(image_path)
     if geo:
         try:
@@ -129,14 +184,15 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
         except Exception:
             addr = f"Lat {geo['lat']}, Lon {geo['lon']}"
         return {
-            "method": "GeoTIFF CRS Projection",
+            "method": "GeoTIFF CRS Header",
             "identified_place": addr,
             "latitude": geo["lat"],
             "longitude": geo["lon"],
             "confidence": "Exact (100%)",
-            "visual_clues": "Extracted directly from GeoTIFF spatial projection header."
+            "visual_clues": "Extracted from georeferenced GeoTIFF spatial projection."
         }
 
+    # Tier 2: EXIF GPS Tags
     exif_geo = _extract_exif_coords(image_path)
     if exif_geo:
         try:
@@ -145,68 +201,47 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
         except Exception:
             addr = f"Lat {exif_geo['lat']}, Lon {exif_geo['lon']}"
         return {
-            "method": "Embedded EXIF GPS",
+            "method": "EXIF GPS Metadata",
             "identified_place": addr,
             "latitude": exif_geo["lat"],
             "longitude": exif_geo["lon"],
             "confidence": "Exact (EXIF)",
-            "visual_clues": "Extracted directly from image EXIF GPS metadata."
+            "visual_clues": "Extracted from embedded camera/drone EXIF GPS tags."
         }
 
+    # Tier 3: Map Label & Coordinate OCR
     ocr_hit = _extract_ocr_location(image_path, region_hint=region_hint)
     if ocr_hit:
         return {
-            "method": "Map Label & Coordinate OCR + OpenStreetMap",
+            "method": "Coordinate & Map-Label OCR + OpenStreetMap",
             "identified_place": ocr_hit["place"],
             "latitude": ocr_hit["lat"],
             "longitude": ocr_hit["lon"],
-            "confidence": "High (Label Match)",
+            "confidence": "High (OCR Verified)",
             "visual_clues": ocr_hit["clues"]
         }
 
-    try:
-        model, processor = _get_clip()
-        image = Image.open(image_path).convert("RGB")
-        pool = SCENE_PROFILES
-        if region_hint:
-            filtered = [p for p in SCENE_PROFILES if region_hint.lower() in p[0].lower() or region_hint.lower() in p[1].lower()]
-            if filtered:
-                pool = filtered
-
-        texts = [desc for _, _, desc in pool]
-        inputs = processor(text=texts, images=image, return_tensors="pt", padding=True)
-        with torch.no_grad():
-            outputs = model(**inputs)
-            probs = outputs.logits_per_image.softmax(dim=1)[0]
-
-        top_indices = torch.topk(probs, k=min(3, len(pool))).indices.tolist()
-        best_idx = top_indices[0]
-        best_place, _, best_desc = pool[best_idx]
-        best_score = round(float(probs[best_idx]) * 100, 1)
-
-        lat, lon, resolved_name = None, None, best_place
-        try:
-            loc = geolocator.geocode(best_place, language="en", timeout=5)
-            if loc:
-                lat, lon = round(loc.latitude, 5), round(loc.longitude, 5)
-                resolved_name = loc.address
-        except Exception:
-            pass
-
+    # Tier 4: Image-to-Image Reference Tile Retrieval (Strict Threshold — No Wild Guessing)
+    tile_hit = _search_reference_tiles(image_path, min_similarity=0.78)
+    if tile_hit:
         return {
-            "method": "Visual CLIP Retrieval + OpenStreetMap",
-            "identified_place": resolved_name,
-            "latitude": lat,
-            "longitude": lon,
-            "confidence": f"{best_score}% visual similarity",
-            "visual_clues": f"Matched visual profile: {best_desc}"
+            "method": "Visual Tile Embedding Match (Image-to-Image)",
+            "identified_place": tile_hit["place"],
+            "latitude": tile_hit["lat"],
+            "longitude": tile_hit["lon"],
+            "confidence": f"{tile_hit['score']}% visual match",
+            "visual_clues": f"Matched indexed satellite reference tile. {tile_hit['notes']}"
         }
-    except Exception as e:
-        return {
-            "method": "Fallback Heuristic",
-            "identified_place": "Unresolved",
-            "latitude": None,
-            "longitude": None,
-            "confidence": "Low",
-            "visual_clues": f"Visual encoder unavailable: {e}"
-        }
+
+    # Honest fallback instead of returning a wrong city
+    return {
+        "method": "Confidence Gate (No Forced Guess)",
+        "identified_place": "Unresolved — No GPS/Labels Found & No Matching Reference Tile",
+        "latitude": None,
+        "longitude": None,
+        "confidence": "Low (Below Threshold)",
+        "visual_clues": (
+            "Raw overhead imagery without GeoTIFF/EXIF coordinates or visible map labels cannot be "
+            "reliably pinned without a matching reference tile. Add a region hint or index this tile in 'Custom Reference Tiles'."
+        )
+    }
