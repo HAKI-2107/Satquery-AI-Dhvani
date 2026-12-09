@@ -6,7 +6,7 @@ from src.agent import run_agentic_pipeline
 from src.geolocator import add_reference_tile, list_reference_tiles
 from src.gee_feed import resolve_target_coords, fetch_live_sentinel_feed, fetch_gee_agronomy_layers
 from src.landsat_engine import fetch_landsat_c2_analysis
-from src.sar_engine import fetch_sentinel1_sar_analysis
+from src.sar_engine import fetch_sentinel1_sar_analysis, detect_sar_flood_change
 from src.spectral_engine import analyze_full_change
 from src.agronomy_engine import analyze_plantation_and_disease
 
@@ -320,6 +320,46 @@ with tab_live:
                         st.table([{"Metric": k, "Value": v} for k, v in metrics["spectral_indices"].items()])
         except Exception as e:
             st.error(f"Google Earth Engine Feed Error: {e}")
+
+    st.divider()
+    st.subheader("Sentinel-1 SAR Bi-Temporal Flood Inundation Mapper (Pre-Flood vs. Post-Flood dB)")
+    fc1, fc2, fc3 = st.columns(3)
+    with fc1:
+        pre_s = st.date_input("Pre-Flood Baseline Start", value=datetime.date.today() - datetime.timedelta(days=150))
+        pre_e = st.date_input("Pre-Flood Baseline End", value=datetime.date.today() - datetime.timedelta(days=60))
+    with fc2:
+        post_s = st.date_input("Post-Flood Window Start", value=datetime.date.today() - datetime.timedelta(days=59))
+        post_e = st.date_input("Post-Flood Window End", value=datetime.date.today())
+    with fc3:
+        db_drop = st.slider("Backscatter Drop Threshold (dB)", min_value=-7.0, max_value=-1.5, value=-3.5, step=0.5)
+        run_flood = st.button("Map Newly Inundated Flood Zones (SAR dB)")
+
+    if run_flood:
+        try:
+            with st.spinner("Computing Refined Lee filtered VV log-ratio difference (Post dB - Pre dB)..."):
+                f_coords = resolve_target_coords(place_query=target_place, lat=manual_lat, lon=manual_lon)
+                flood_res = detect_sar_flood_change(
+                    lat=f_coords["lat"],
+                    lon=f_coords["lon"],
+                    pre_start=pre_s.isoformat(),
+                    pre_end=pre_e.isoformat(),
+                    post_start=post_s.isoformat(),
+                    post_end=post_e.isoformat(),
+                    radius_km=radius_km,
+                    delta_threshold_db=db_drop
+                )
+            st.success(
+                f"**SAR Flood Change Complete ({f_coords['place']}):** Newly Inundated Area = **{flood_res['inundated_area_km2']} km²** "
+                f"({flood_res['inundated_swath_pct']}% of swath) | Mean Backscatter Drop = **{flood_res['mean_flood_drop_db']} dB** | "
+                f"Permanent Water Excluded = **{flood_res['permanent_water_km2']} km²**"
+            )
+            st.image(
+                flood_res["flood_map_path"],
+                caption=f"Sentinel-1 Flood Inundation Map (Magenta/Red = Newly Inundated Water < {db_drop} dB drop, Cyan = Permanent Water)",
+                width=650
+            )
+        except Exception as fe:
+            st.error(f"SAR Flood Mapping Error: {fe}")
 
 # --- TAB 4: CUSTOM REFERENCE TILES ---
 with tab_tiles:

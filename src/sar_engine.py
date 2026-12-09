@@ -131,3 +131,109 @@ def fetch_sentinel1_sar_analysis(
         "mean_vh_db": round(float(stats.get("VH") or 0.0), 2),
         "sar_water_pct": round(float(water_area.get("VV") or 0.0) * 100.0, 2)
     }
+
+def detect_sar_flood_change(
+    lat: float,
+    lon: float,
+    pre_start: str,
+    pre_end: str,
+    post_start: str,
+    post_end: str,
+    radius_km: float = 10.0,
+    delta_threshold_db: float = -3.5,
+    post_water_db: float = -15.5,
+    out_flood_path: str = "data/uploads/s1_flood_inundation.png"
+) -> dict:
+    """
+    Compares pre-flood baseline and post-flood Sentinel-1 IW GRD VV backscatter (dB)
+    after Refined Lee speckle filtering to isolate newly inundated flood zones
+    while excluding permanent water bodies.
+    """
+    ok, msg = init_gee()
+    if not ok:
+        raise RuntimeError(msg)
+
+    region = ee.Geometry.Point([lon, lat]).buffer(radius_km * 1000).bounds()
+
+    base_col = (
+        ee.ImageCollection("COPERNICUS/S1_GRD")
+        .filterBounds(region)
+        .filter(ee.Filter.eq("instrumentMode", "IW"))
+        .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
+    )
+
+    pre_col = base_col.filterDate(pre_start, pre_end)
+    post_col = base_col.filterDate(post_start, post_end)
+
+    pre_count = pre_col.size().getInfo()
+    post_count = post_col.size().getInfo()
+    if pre_count == 0 or post_count == 0:
+        raise ValueError(f"Insufficient Sentinel-1 scenes (Pre: {pre_count}, Post: {post_count}). Widen date windows.")
+
+    # Use median composite for pre-flood baseline to suppress transient noise, and latest pass for post-flood
+    pre_vv_clean = refined_lee_filter(pre_col.select("VV").median().clip(region))
+    post_latest = post_col.sort("system:time_start", False).first()
+    post_vv_clean = refined_lee_filter(post_latest.select("VV").clip(region))
+
+    post_ts = post_latest.get("system:time_start").getInfo()
+    post_date = datetime.datetime.utcfromtimestamp(post_ts / 1000.0).strftime("%Y-%m-%d %H:%M UTC")
+
+    # Backscatter difference in dB: negative values indicate specular water inundation
+    vv_diff_db = post_vv_clean.subtract(pre_vv_clean).rename("VV_Diff_dB")
+
+    # Permanent water mask (already < -16 dB in pre-flood baseline)
+    permanent_water = pre_vv_clean.lt(-16.0)
+
+    # Newly inundated flood mask: strong negative dB drop AND low post-flood VV, excluding permanent water
+    new_flood_mask = (
+        vv_diff_db.lt(delta_threshold_db)
+        .And(post_vv_clean.lt(post_water_db))
+        .And(permanent_water.Not())
+    ).rename("New_Flood")
+
+    # Calculate quantitative inundated area in km^2 and % of swath
+    pixel_area_km2 = ee.Image.pixelArea().divide(1e6)
+    flood_area_img = new_flood_mask.multiply(pixel_area_km2).rename("Flood_km2")
+    perm_area_img = permanent_water.multiply(pixel_area_km2).rename("PermWater_km2")
+
+    area_stats = (
+        flood_area_img.addBands([perm_area_img, vv_diff_db])
+        .reduceRegion(reducer=ee.Reducer.sum(), geometry=region, scale=30, maxPixels=1e7)
+        .getInfo()
+    )
+    pct_stats = (
+        new_flood_mask.reduceRegion(reducer=ee.Reducer.mean(), geometry=region, scale=30, maxPixels=1e7)
+        .getInfo()
+    )
+    mean_drop = (
+        vv_diff_db.updateMask(new_flood_mask)
+        .reduceRegion(reducer=ee.Reducer.mean(), geometry=region, scale=30, maxPixels=1e7)
+        .getInfo()
+    )
+
+    flood_km2 = round(float(area_stats.get("Flood_km2") or 0.0), 2)
+    perm_km2 = round(float(area_stats.get("PermWater_km2") or 0.0), 2)
+    flood_pct = round(float(pct_stats.get("New_Flood") or 0.0) * 100.0, 2)
+    avg_drop_db = round(float(mean_drop.get("VV_Diff_dB") or 0.0), 2)
+
+    # Composite visualization: Grayscale post-flood VV + Cyan permanent water + Bright Red/Magenta new flood inundation
+    base_vis = post_vv_clean.visualize(min=-24, max=0, palette=["0b132b", "3a506b", "8d99ae", "edf2f4"])
+    perm_vis = permanent_water.selfMask().visualize(palette=["00b4d8"])
+    flood_vis = new_flood_mask.selfMask().visualize(palette=["ff0055"])
+    combined_vis = base_vis.blend(perm_vis).blend(flood_vis)
+
+    coords_ring = region.getInfo()["coordinates"]
+    os.makedirs(os.path.dirname(out_flood_path), exist_ok=True)
+    with open(out_flood_path, "wb") as f:
+        f.write(requests.get(combined_vis.getThumbURL({"region": coords_ring, "dimensions": 800, "format": "png"}), timeout=20).content)
+
+    return {
+        "flood_map_path": out_flood_path,
+        "post_acquisition": post_date,
+        "pre_scene_count": pre_count,
+        "post_scene_count": post_count,
+        "inundated_area_km2": flood_km2,
+        "permanent_water_km2": perm_km2,
+        "inundated_swath_pct": flood_pct,
+        "mean_flood_drop_db": avg_drop_db
+    }
