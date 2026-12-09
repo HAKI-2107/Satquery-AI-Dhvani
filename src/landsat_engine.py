@@ -85,3 +85,86 @@ def fetch_landsat_c2_analysis(
         "mean_ndbi": round(float(stats.get("NDBI") or 0.0), 3),
         "mean_lst_c": round(float(stats.get("LST_C") or 0.0), 1)
     }
+
+def fetch_12month_timeseries(
+    lat: float,
+    lon: float,
+    radius_km: float = 5.0
+) -> list:
+    """
+    Computes a 12-month monthly time series of Sentinel-2 NDVI (10m)
+    and Landsat 8/9 Collection 2 Land Surface Temperature (°C) for any location.
+    """
+    ok, msg = init_gee()
+    if not ok:
+        raise RuntimeError(msg)
+
+    region = ee.Geometry.Point([lon, lat]).buffer(radius_km * 1000).bounds()
+    today = datetime.date.today()
+
+    # Build 12 monthly intervals ending this month
+    months = []
+    year, month = today.year, today.month
+    for _ in range(12):
+        start_m = datetime.date(year, month, 1)
+        if month == 12:
+            end_m = datetime.date(year + 1, 1, 1)
+        else:
+            end_m = datetime.date(year, month + 1, 1)
+        months.append((start_m.strftime("%Y-%m"), start_m.isoformat(), end_m.isoformat()))
+        month -= 1
+        if month == 0:
+            month = 12
+            year -= 1
+    months.reverse()
+
+    s2_base = (
+        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        .filterBounds(region)
+        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 35))
+    )
+    ls_base = (
+        ee.ImageCollection("LANDSAT/LC08/C02/T1_L2")
+        .merge(ee.ImageCollection("LANDSAT/LC09/C02/T1_L2"))
+        .filterBounds(region)
+        .filter(ee.Filter.lt("CLOUD_COVER", 40))
+        .map(mask_landsat_c2_sr)
+    )
+
+    records = []
+    for label, s_iso, e_iso in months:
+        s2_m = s2_base.filterDate(s_iso, e_iso)
+        ls_m = ls_base.filterDate(s_iso, e_iso)
+
+        ndvi_val = None
+        lst_val = None
+
+        try:
+            if s2_m.size().getInfo() > 0:
+                ndvi_img = s2_m.median().normalizedDifference(["B8", "B4"]).rename("NDVI")
+                st_ndvi = ndvi_img.reduceRegion(
+                    reducer=ee.Reducer.mean(), geometry=region, scale=30, maxPixels=1e7
+                ).getInfo()
+                if st_ndvi.get("NDVI") is not None:
+                    ndvi_val = round(float(st_ndvi["NDVI"]), 3)
+        except Exception:
+            pass
+
+        try:
+            if ls_m.size().getInfo() > 0:
+                lst_img = ls_m.select("LST_C").median()
+                st_lst = lst_img.reduceRegion(
+                    reducer=ee.Reducer.mean(), geometry=region, scale=60, maxPixels=1e7
+                ).getInfo()
+                if st_lst.get("LST_C") is not None:
+                    lst_val = round(float(st_lst["LST_C"]), 1)
+        except Exception:
+            pass
+
+        records.append({
+            "Month": label,
+            "Sentinel-2 NDVI": ndvi_val,
+            "Land Surface Temp (°C)": lst_val
+        })
+
+    return records

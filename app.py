@@ -5,7 +5,7 @@ import streamlit as st
 from src.agent import run_agentic_pipeline
 from src.geolocator import add_reference_tile, list_reference_tiles
 from src.gee_feed import resolve_target_coords, fetch_live_sentinel_feed, fetch_gee_agronomy_layers
-from src.landsat_engine import fetch_landsat_c2_analysis, fetch_12month_timeseries
+from src.landsat_engine import fetch_landsat_c2_analysis, fetch_12month_timeseries, fetch_12month_timeseries
 from src.sar_engine import fetch_sentinel1_sar_analysis, detect_sar_flood_change
 from src.spectral_engine import analyze_full_change
 from src.agronomy_engine import analyze_plantation_and_disease
@@ -320,6 +320,32 @@ with tab_live:
                         st.table([{"Metric": k, "Value": v} for k, v in metrics["spectral_indices"].items()])
         except Exception as e:
             st.error(f"Google Earth Engine Feed Error: {e}")
+
+    st.divider()
+    st.subheader("12-Month Seasonal Time-Series (Sentinel-2 NDVI & Landsat Land Surface Temperature)")
+    if st.button("Plot 12-Month NDVI & Surface Temperature Trend"):
+        try:
+            with st.spinner("Aggregating 12 monthly Sentinel-2 & Landsat 8/9 composites from Google Earth Engine..."):
+                ts_coords = resolve_target_coords(place_query=target_place, lat=manual_lat, lon=manual_lon)
+                ts_rows = fetch_12month_timeseries(
+                    lat=ts_coords["lat"],
+                    lon=ts_coords["lon"],
+                    radius_km=min(radius_km, 10)
+                )
+            df_ts = pd.DataFrame(ts_rows).set_index("Month")
+            st.success(f"**12-Month Climate & Vegetation Trend for {ts_coords['place']} (`{ts_coords['lat']}, {ts_coords['lon']}`)**")
+
+            ch1, ch2 = st.columns(2)
+            with ch1:
+                st.markdown("**Monthly Vegetation Vigor (Sentinel-2 Mean NDVI)**")
+                st.line_chart(df_ts[["Sentinel-2 NDVI"]], color="#1a9850")
+            with ch2:
+                st.markdown("**Monthly Thermal Profile (Landsat 8/9 Mean LST °C)**")
+                st.line_chart(df_ts[["Land Surface Temp (°C)"]], color="#d73027")
+
+            st.table(ts_rows)
+        except Exception as te:
+            st.error(f"Time-Series Aggregation Error: {te}")
 
     st.divider()
     st.subheader("12-Month Seasonal Time-Series (Sentinel-2 NDVI & Landsat Land Surface Temperature)")
