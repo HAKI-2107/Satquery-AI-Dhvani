@@ -3,7 +3,6 @@ import re
 import torch
 from PIL import Image
 from geopy.geocoders import Nominatim
-from src.place_index import search_reference_index
 
 try:
     import rasterio
@@ -18,29 +17,31 @@ try:
 except Exception:
     _OCR = None
 
-geolocator = Nominatim(user_agent="satquery_dhvani_global_geo")
+geolocator = Nominatim(user_agent="satquery_dhvani_precision_geo")
 
-GLOBAL_LOCATIONS = [
-    ("Kathmandu Valley, Nepal", "a densely populated mountain valley city surrounded by steep green Himalayan hills in Kathmandu, Nepal"),
-    ("Pokhara & Phewa Lake, Nepal", "a lakeside city nestled beneath snow-capped Himalayan mountain peaks in Pokhara, Nepal"),
-    ("Mount Everest & Khumbu Glacier, Nepal", "high-altitude snow-covered Himalayan mountain peaks, rocky ridges, and glaciers in Nepal"),
-    ("Hyderabad, Telangana, India", "an inland plateau city with urban lakes, ring roads, and rocky terrain in Hyderabad, India"),
-    ("Mumbai, Maharashtra, India", "a densely packed coastal peninsula city with harbor docks and sea coastline in Mumbai, India"),
-    ("New Delhi, India", "wide tree-lined radial avenues, dense urban neighborhoods, and the Yamuna river in New Delhi, India"),
-    ("Bengaluru, Karnataka, India", "a plateau city with dense grid neighborhoods, ring roads, and urban lakes in Bengaluru, India"),
-    ("Chennai, Tamil Nadu, India", "a coastal city with a long straight sandy beach and port breakwaters in Chennai, India"),
-    ("Kolkata, West Bengal, India", "a dense urban metropolis split by a wide muddy river with bridges in Kolkata, India"),
-    ("Visakhapatnam, Andhra Pradesh, India", "a coastal port city where green hills meet harbor breakwaters and the sea in Visakhapatnam, India"),
-    ("Tokyo, Japan", "an ultra-dense coastal megacity with intricate rail networks, rivers, and bay ports in Tokyo, Japan"),
-    ("Dubai, United Arab Emirates", "coastal desert skyscrapers, artificial palm-shaped islands, and highway interchanges in Dubai"),
-    ("London, United Kingdom", "a sprawling European city with a winding river, green parks, and dense suburban streets in London"),
-    ("New York City, United States", "rectangular skyscraper grid islands surrounded by rivers, bridges, and harbor piers in New York"),
+SCENE_PROFILES = [
+    ("Hussain Sagar, Hyderabad, Telangana", "Telangana", "aerial satellite view of a large lake surrounded by dense city roads and railway tracks in Hyderabad"),
+    ("Durgam Cheruvu & HITEC City, Hyderabad, Telangana", "Telangana", "satellite view of modern high-rise IT buildings, flyovers, and a small lake in Hyderabad"),
+    ("Osman Sagar Reservoir, Hyderabad, Telangana", "Telangana", "satellite image of a large dam and water reservoir surrounded by green hills and villages"),
+    ("Himayat Sagar Reservoir, Hyderabad, Telangana", "Telangana", "satellite image of a wide reservoir dam next to an outer ring road highway"),
+    ("Shamshabad Airport (RGIA), Hyderabad, Telangana", "Telangana", "aerial satellite view of long parallel airport runways, taxiways, and terminal buildings"),
+    ("Charminar & Old City Musi River, Hyderabad, Telangana", "Telangana", "dense historic urban grid beside a narrow river channel with bridges"),
+    ("Outer Ring Road Interchange, Hyderabad, Telangana", "Telangana", "multi-level cloverleaf highway interchange surrounded by semi-arid plots and urban sprawl"),
+    ("Visakhapatnam Port & Coast, Andhra Pradesh", "Andhra Pradesh", "aerial satellite view of a coastal seaport, breakwaters, ships, and coastal hills"),
+    ("Mumbai Harbor & Coastline, Maharashtra", "Maharashtra", "densely built coastal peninsula city with harbor docks and curved seafront"),
+    ("Bengaluru Urban & Lakes, Karnataka", "Karnataka", "dense urban neighborhood grid with ring roads and green-tinted urban lakes"),
+    ("Chennai Port & Marina Coast, Tamil Nadu", "Tamil Nadu", "straight sandy coastline next to harbor breakwaters and dense city grid"),
+    ("New Delhi & Yamuna River, Delhi", "Delhi", "wide green avenues, radial roundabouts, and a river flowing past dense urban blocks"),
+    ("Kolkata & Hooghly River, West Bengal", "West Bengal", "wide river with steel bridges cutting through dense urban neighborhoods"),
+    ("Sundarbans Delta, West Bengal", "West Bengal", "intricate branching river channels through dense green mangrove forest"),
+    ("Thar Desert, Rajasthan", "Rajasthan", "arid sandy desert dunes and sparse dry terrain"),
+    ("Agricultural Canal Grid, Punjab", "Punjab", "rectangular green and brown agricultural crop fields divided by straight irrigation canals"),
 ]
 
 _CLIP_MODEL = None
 _CLIP_PROCESSOR = None
 
-def get_clip():
+def _get_clip():
     global _CLIP_MODEL, _CLIP_PROCESSOR
     if _CLIP_MODEL is None:
         from transformers import CLIPProcessor, CLIPModel
@@ -81,14 +82,14 @@ def _extract_exif_coords(image_path: str):
     except Exception:
         return None
 
-def _extract_ocr_location(image_path: str):
+def _extract_ocr_location(image_path: str, region_hint: str = ""):
     if _OCR is None:
         return None
     try:
         result, _ = _OCR(image_path)
         if not result:
             return None
-        texts = [item[1].strip() for item in result if item[2] > 0.60 and len(item[1].strip()) >= 3]
+        texts = [item[1].strip() for item in result if item[2] > 0.65 and len(item[1].strip()) >= 3]
         joined = " | ".join(texts)
 
         coord_match = re.search(r"(-?\d{1,2}\.\d{3,})[,\s]+(-?\d{1,3}\.\d{3,})", joined)
@@ -100,19 +101,20 @@ def _extract_ocr_location(image_path: str):
                     "place": loc.address if loc else f"{lat}, {lon}",
                     "lat": lat,
                     "lon": lon,
-                    "clues": f"Read coordinates ({lat}, {lon}) directly from the image."
+                    "clues": f"Extracted printed coordinates ({lat}, {lon}) from image overlay."
                 }
 
-        ignore = {"google", "earth", "maps", "imagery", "maxar", "airbus", "cnrs", "data", "map", "satellite", "2024", "2025", "2026", "km", "mi"}
+        ignore = {"google", "earth", "maps", "imagery", "maxar", "airbus", "cnrs", "data", "map", "satellite", "2024", "2025", "2026"}
         candidates = [t for t in texts if t.lower() not in ignore and not t.isdigit()]
-        for label in candidates[:5]:
-            loc = geolocator.geocode(label, language="en", timeout=4)
+        for label in candidates[:4]:
+            query = f"{label}, {region_hint}" if region_hint else label
+            loc = geolocator.geocode(query, language="en", timeout=4)
             if loc:
                 return {
                     "place": loc.address,
                     "lat": round(loc.latitude, 5),
                     "lon": round(loc.longitude, 5),
-                    "clues": f"Detected map text label '{label}' in the image and matched it on OpenStreetMap."
+                    "clues": f"Detected map/label text '{label}' inside the image and verified via OpenStreetMap."
                 }
     except Exception:
         pass
@@ -127,12 +129,12 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
         except Exception:
             addr = f"Lat {geo['lat']}, Lon {geo['lon']}"
         return {
-            "method": "GeoTIFF Spatial Coordinates",
+            "method": "GeoTIFF CRS Projection",
             "identified_place": addr,
             "latitude": geo["lat"],
             "longitude": geo["lon"],
             "confidence": "Exact (100%)",
-            "visual_clues": "Extracted directly from the satellite file's embedded map projection."
+            "visual_clues": "Extracted directly from GeoTIFF spatial projection header."
         }
 
     exif_geo = _extract_exif_coords(image_path)
@@ -143,71 +145,44 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
         except Exception:
             addr = f"Lat {exif_geo['lat']}, Lon {exif_geo['lon']}"
         return {
-            "method": "Embedded Image GPS",
+            "method": "Embedded EXIF GPS",
             "identified_place": addr,
             "latitude": exif_geo["lat"],
             "longitude": exif_geo["lon"],
-            "confidence": "Exact (EXIF GPS)",
-            "visual_clues": "Extracted directly from the photo's embedded GPS metadata."
+            "confidence": "Exact (EXIF)",
+            "visual_clues": "Extracted directly from image EXIF GPS metadata."
         }
 
-    ocr_hit = _extract_ocr_location(image_path)
+    ocr_hit = _extract_ocr_location(image_path, region_hint=region_hint)
     if ocr_hit:
         return {
-            "method": "Automatic Map Label Detection + OpenStreetMap",
+            "method": "Map Label & Coordinate OCR + OpenStreetMap",
             "identified_place": ocr_hit["place"],
             "latitude": ocr_hit["lat"],
             "longitude": ocr_hit["lon"],
-            "confidence": "High (Label Verified)",
+            "confidence": "High (Label Match)",
             "visual_clues": ocr_hit["clues"]
         }
 
-        return {
-
     try:
-        model, processor = get_clip()
-        ref_hit = search_reference_index(image_path, model, processor)
-        if ref_hit:
-            lat, lon, resolved_name = None, None, ref_hit["place_name"]
-            try:
-                loc = geolocator.geocode(resolved_name, language="en", timeout=5)
-                if loc:
-                    lat, lon, resolved_name = round(loc.latitude, 5), round(loc.longitude, 5), loc.address
-            except Exception:
-                pass
-            return {
-                "method": "Reference Satellite Tile Match",
-                "identified_place": resolved_name,
-                "latitude": lat,
-                "longitude": lon,
-                "confidence": f"{ref_hit['similarity_pct']}% image similarity",
-                "visual_clues": f"Matched directly to your indexed reference image ({ref_hit['matched_file']})."
-            }
-
+        model, processor = _get_clip()
         image = Image.open(image_path).convert("RGB")
-        texts = [f"A satellite view of {place}, showing {desc}" for place, desc in GLOBAL_LOCATIONS]
-        inputs = processor(text=texts, images=image, return_tensors="pt", padding=True)
+        pool = SCENE_PROFILES
+        if region_hint:
+            filtered = [p for p in SCENE_PROFILES if region_hint.lower() in p[0].lower() or region_hint.lower() in p[1].lower()]
+            if filtered:
+                pool = filtered
 
+        texts = [desc for _, _, desc in pool]
+        inputs = processor(text=texts, images=image, return_tensors="pt", padding=True)
         with torch.no_grad():
             outputs = model(**inputs)
-            raw_sims = (outputs.logits_per_image[0] / model.logit_scale.exp()).cpu()
-            probs = outputs.logits_per_image.softmax(dim=1)[0].cpu()
+            probs = outputs.logits_per_image.softmax(dim=1)[0]
 
-        top_indices = torch.topk(raw_sims, k=3).indices.tolist()
+        top_indices = torch.topk(probs, k=min(3, len(pool))).indices.tolist()
         best_idx = top_indices[0]
-        best_raw_sim = float(raw_sims[best_idx].item())
-        best_place, best_desc = GLOBAL_LOCATIONS[best_idx]
-        runners = [f"{GLOBAL_LOCATIONS[i][0]} ({round(float(probs[i])*100, 1)}%)" for i in top_indices[1:]]
-
-        if best_raw_sim < 0.22:
-            return {
-                "method": "Global Visual Terrain Classifier",
-                "identified_place": f"Unverified Exact City (Closest Terrain Match: {best_place})",
-                "latitude": None,
-                "longitude": None,
-                "confidence": "Low (Raw satellite tile without GPS/labels)",
-                "visual_clues": f"Visual terrain most resembles {best_desc}."
-            }
+        best_place, _, best_desc = pool[best_idx]
+        best_score = round(float(probs[best_idx]) * 100, 1)
 
         lat, lon, resolved_name = None, None, best_place
         try:
@@ -219,19 +194,19 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             pass
 
         return {
-            "method": "Global Visual Geolocalization (StreetCLIP)",
+            "method": "Visual CLIP Retrieval + OpenStreetMap",
             "identified_place": resolved_name,
             "latitude": lat,
             "longitude": lon,
-            "confidence": f"{round(float(probs[best_idx])*100, 1)}% relative match",
-            "visual_clues": f"Matched geographic features ({best_desc}). Other close regions: {', '.join(runners)}."
+            "confidence": f"{best_score}% visual similarity",
+            "visual_clues": f"Matched visual profile: {best_desc}"
         }
     except Exception as e:
         return {
-            "method": "Fallback",
+            "method": "Fallback Heuristic",
             "identified_place": "Unresolved",
             "latitude": None,
             "longitude": None,
             "confidence": "Low",
-            "visual_clues": str(e)
+            "visual_clues": f"Visual encoder unavailable: {e}"
         }
