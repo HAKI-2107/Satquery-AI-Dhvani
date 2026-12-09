@@ -6,6 +6,7 @@ from src.agent import run_agentic_pipeline
 from src.geolocator import add_reference_tile, list_reference_tiles
 from src.gee_feed import resolve_target_coords, fetch_live_sentinel_feed, fetch_gee_agronomy_layers
 from src.landsat_engine import fetch_landsat_c2_analysis
+from src.sar_engine import fetch_sentinel1_sar_analysis
 from src.spectral_engine import analyze_full_change
 from src.agronomy_engine import analyze_plantation_and_disease
 
@@ -248,6 +249,23 @@ with tab_live:
                         "acquisition_info": f"Landsat 8/9 C2 T1_L2 (QA_PIXEL Cloud-Masked) | Scenes: {ls['scene_count']} | Mean Surface Temp: {ls['mean_lst_c']} °C | NDVI: {ls['mean_ndvi']} | NDBI: {ls['mean_ndbi']}"
                     }
                     st.image(ls["lst_path"], caption=f"Landsat 8/9 Land Surface Temperature Map (Mean: {ls['mean_lst_c']} °C)", width=550)
+                elif sensor_choice == "Sentinel-1 SAR":
+                    sar = fetch_sentinel1_sar_analysis(
+                        lat=coords["lat"],
+                        lon=coords["lon"],
+                        radius_km=radius_km,
+                        lookback_days=lookback_days,
+                        filter_type="Refined Lee",
+                        water_threshold_db=-16.0,
+                        out_sar_path="data/uploads/gee_live_scene.png"
+                    )
+                    feed = {
+                        "image_path": sar["sar_path"],
+                        "latitude": coords["lat"],
+                        "longitude": coords["lon"],
+                        "acquisition_info": f"Sentinel-1 IW GRD ({sar['orbit_pass']} | {sar['filter_used']} Filter) | Acquired: {sar['acquisition_date']} | Mean VV: {sar['mean_vv_db']} dB | Mean VH: {sar['mean_vh_db']} dB | SAR Water Extent: {sar['sar_water_pct']}%"
+                    }
+                    st.image(sar["water_path"], caption=f"Sentinel-1 VV < -16 dB Water & Flood Mask ({sar['sar_water_pct']}% Water)", width=550)
                 else:
                     feed = fetch_live_sentinel_feed(
                         lat=coords["lat"],
