@@ -8,66 +8,66 @@ _QWEN_MODEL = None
 _QWEN_PROCESSOR = None
 MODEL_ID = "Qwen/Qwen2.5-VL-3B-Instruct"
 
+def _get_secret(name: str) -> str:
+    val = os.environ.get(name, "")
+    if not val:
+        try:
+            import streamlit as st
+            val = st.secrets.get(name, "")
+        except Exception:
+            pass
+    return val.strip()
+
 def _is_low_ram_cloud() -> bool:
-    """Detects Streamlit Community Cloud or constrained containers (< 3.5 GB RAM)."""
     if os.environ.get("STREAMLIT_SHARING_MODE") or os.path.exists("/mount/src"):
         return True
     try:
         with open("/proc/meminfo", "r") as f:
             for line in f:
                 if line.startswith("MemTotal:"):
-                    kb = int(line.split()[1])
-                    return kb < 3_500_000
+                    return int(line.split()[1]) < 3_500_000
     except Exception:
         pass
     return False
 
-def _get_local_qwen():
-    global _QWEN_MODEL, _QWEN_PROCESSOR
-    if _QWEN_MODEL is None:
-        from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor
-        dtype = torch.float16 if torch.cuda.is_available() else torch.float32
-        device_map = "auto" if torch.cuda.is_available() else None
+def _encode_image_jpeg(image_path: str, max_dim: int = 1024) -> str:
+    img = Image.open(image_path).convert("RGB")
+    if max(img.size) > max_dim:
+        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    os.makedirs("outputs", exist_ok=True)
+    tmp = "outputs/_vlm_input.jpg"
+    img.save(tmp, format="JPEG", quality=88)
+    with open(tmp, "rb") as f:
+        return base64.b64encode(f.read()).decode("utf-8")
 
-        _QWEN_PROCESSOR = AutoProcessor.from_pretrained(MODEL_ID)
-        _QWEN_MODEL = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            MODEL_ID,
-            torch_dtype=dtype,
-            device_map=device_map
-        )
-        _QWEN_MODEL.eval()
-    return _QWEN_MODEL, _QWEN_PROCESSOR
-
-def _try_ollama(image_path: str, prompt: str) -> str:
+def _try_gemini_vision(image_path: str, prompt: str) -> str:
+    api_key = _get_secret("GEMINI_API_KEY")
+    if not api_key:
+        return ""
     try:
-        with open(image_path, "rb") as f:
-            img_b64 = base64.b64encode(f.read()).decode("utf-8")
-        for m in ["qwen2.5vl:3b", "qwen2.5vl:7b", "qwen2.5vl"]:
-            resp = requests.post(
-                "http://localhost:11434/api/generate",
-                json={"model": m, "prompt": prompt, "images": [img_b64], "stream": False},
-                timeout=35
-            )
-            if resp.status_code == 200:
-                return resp.json().get("response", "").strip()
+        img_b64 = _encode_image_jpeg(image_path)
+        url = f"https://googleapis.com{api_key}"
+        payload = {
+            "contents": [{
+                "parts": [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}}
+                ]
+            }]
+        }
+        resp = requests.post(url, json=payload, timeout=30)
+        if resp.status_code == 200:
+            return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
     except Exception:
         pass
     return ""
 
 def _try_hf_router(image_path: str, prompt: str) -> str:
-    """Uses Hugging Face Inference API on cloud hosts if HF_TOKEN is configured in Secrets."""
-    hf_token = os.environ.get("HF_TOKEN", "")
-    if not hf_token:
-        try:
-            import streamlit as st
-            hf_token = st.secrets.get("HF_TOKEN", "")
-        except Exception:
-            pass
+    hf_token = _get_secret("HF_TOKEN")
     if not hf_token:
         return ""
     try:
-        with open(image_path, "rb") as f:
-            img_b64 = base64.b64encode(f.read()).decode("utf-8")
+        img_b64 = _encode_image_jpeg(image_path)
         resp = requests.post(
             "https://huggingface.co",
             headers={"Authorization": f"Bearer {hf_token}"},
@@ -80,9 +80,9 @@ def _try_hf_router(image_path: str, prompt: str) -> str:
                         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}
                     ]
                 }],
-                "max_tokens": 340
+                "max_tokens": 420
             },
-            timeout=30
+            timeout=35
         )
         if resp.status_code == 200:
             return resp.json()["choices"][0]["message"]["content"].strip()
@@ -90,78 +90,112 @@ def _try_hf_router(image_path: str, prompt: str) -> str:
         pass
     return ""
 
-def run_qwen_vlm(image_path: str, prompt: str, max_new_tokens: int = 340) -> str:
-    ollama_out = _try_ollama(image_path, prompt)
-    if ollama_out:
-        return ollama_out
+def _try_ollama(image_path: str, prompt: str) -> str:
+    try:
+        img_b64 = _encode_image_jpeg(image_path, max_dim=768)
+        for m in ["qwen2.5vl:3b", "qwen2.5vl:7b", "qwen2.5vl"]:
+            resp = requests.post(
+                "http://localhost:11434/api/generate",
+                json={"model": m, "prompt": prompt, "images": [img_b64], "stream": False},
+                timeout=45
+            )
+            if resp.status_code == 200:
+                return resp.json().get("response", "").strip()
+    except Exception:
+        pass
+    return ""
 
-    if _is_low_ram_cloud():
-        hf_out = _try_hf_router(image_path, prompt)
-        if hf_out:
-            return hf_out
-        raise RuntimeError("Cloud RAM limit active; using lightweight GIS narrator.")
+def _get_local_qwen():
+    global _QWEN_MODEL, _QWEN_PROCESSOR
+    if _QWEN_MODEL is None:
+        from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor
+        dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+        device_map = "auto" if torch.cuda.is_available() else None
+        _QWEN_PROCESSOR = AutoProcessor.from_pretrained(MODEL_ID)
+        _QWEN_MODEL = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+            MODEL_ID, torch_dtype=dtype, device_map=device_map
+        )
+        _QWEN_MODEL.eval()
+    return _QWEN_MODEL, _QWEN_PROCESSOR
 
-    model, processor = _get_local_qwen()
-    from qwen_vl_utils import process_vision_info
+def run_vision_model(image_path: str, prompt: str) -> tuple[str, str]:
+    """Returns (response_text, engine_used)."""
+    # 1. Local Ollama if running
+    out = _try_ollama(image_path, prompt)
+    if out:
+        return out, "Ollama (Qwen2.5-VL)"
 
-    img = Image.open(image_path).convert("RGB")
-    if max(img.size) > 768:
-        img.thumbnail((768, 768), Image.Resampling.LANCZOS)
+    # 2. Cloud Vision APIs (Zero RAM — works on Streamlit Cloud & local)
+    out = _try_hf_router(image_path, prompt)
+    if out:
+        return out, "Qwen2.5-VL-7B (HF Cloud)"
 
-    messages = [{
-        "role": "user",
-        "content": [{"type": "image", "image": img}, {"type": "text", "text": prompt}],
-    }]
+    out = _try_gemini_vision(image_path, prompt)
+    if out:
+        return out, "Gemini-2.5-Flash Vision"
 
-    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    image_inputs, video_inputs = process_vision_info(messages)
-    inputs = processor(text=[text], images=image_inputs, videos=video_inputs, padding=True, return_tensors="pt")
-    if torch.cuda.is_available():
-        inputs = inputs.to("cuda")
+    # 3. Local HuggingFace Qwen2.5-VL-3B (if machine has >= 4GB RAM)
+    if not _is_low_ram_cloud():
+        model, processor = _get_local_qwen()
+        from qwen_vl_utils import process_vision_info
 
-    with torch.no_grad():
-        generated_ids = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
-        trimmed = [out_ids[len(in_ids):] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)]
-        return processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
+        img = Image.open(image_path).convert("RGB")
+        if max(img.size) > 768:
+            img.thumbnail((768, 768), Image.Resampling.LANCZOS)
+
+        messages = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": prompt}]}]
+        text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        image_inputs, video_inputs = process_vision_info(messages)
+        inputs = processor(text=[text], images=image_inputs, videos=video_inputs, padding=True, return_tensors="pt")
+        if torch.cuda.is_available():
+            inputs = inputs.to("cuda")
+
+        with torch.no_grad():
+            generated_ids = model.generate(**inputs, max_new_tokens=380, do_sample=False)
+            trimmed = [out_ids[len(in_ids):] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)]
+            return processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip(), MODEL_ID
+
+    return "", "None (Add HF_TOKEN or GEMINI_API_KEY in Streamlit Secrets for Cloud Vision)"
 
 def analyze_scene_and_geolocate_vlm(image_path: str, user_prompt: str, gis_context: str = "") -> dict:
     vlm_prompt = (
-        "You are an expert Earth-observation analyst writing in clear, everyday English (no pixel math). "
-        f"Examine the ENTIRE image carefully to answer: '{user_prompt}'.\n"
-        f"Terrain context: {gis_context}.\n"
-        "Respond strictly using these 4 labeled headers:\n"
-        "LANDMARKS_DESCRIPTION: Write 4 to 5 vivid, detailed sentences describing every visible landmark, water body, river, bridge, "
-        "road network, building style, agricultural field, or mountain range across the top, center, and bottom of the image.\n"
-        "TOP_CANDIDATES: List up to 3 ranked real-world locations separated by ' | ' in format 'City, Country'. If generic terrain, write 'Unknown'.\n"
-        "CONFIDENCE_TIER: Choose one: Exact Landmark | Nearby City | Regional Biome | Unverified Terrain\n"
-        "VISUAL_EVIDENCE: List 3 specific visual signals from the pixels that point to this location."
+        "You are an expert visual intelligence and satellite imagery analyst. Look carefully at the ACTUAL pixels of this image—do NOT guess blindly.\n"
+        f"User Question: '{user_prompt}'\n"
+        "Respond strictly using these 4 labeled sections:\n"
+        "LANDMARKS_DESCRIPTION: Write 4 to 5 concrete, specific sentences describing exactly what is visible in this image (buildings, roofs, road shapes, bridges, water bodies, coastlines, mountain peaks, terrain colors, vehicles, or landmarks). Only describe things you actually see.\n"
+        "TOP_CANDIDATES: List up to 3 real-world places separated by ' | ' in format 'Specific Landmark or City, Country' (e.g., 'Pokhara, Nepal | Kathmandu, Nepal'). If you genuinely cannot identify the geographic location from the visual evidence, write 'Unknown'.\n"
+        "CONFIDENCE_TIER: Choose one: Exact Landmark | Nearby City | Regional Area | Unverified\n"
+        "VISUAL_EVIDENCE: Explain in 2 sentences the specific visual clues in the image (architecture, terrain, water shape, road markings, vegetation) that support your location conclusion."
     )
 
     try:
-        raw = run_qwen_vlm(image_path, vlm_prompt, max_new_tokens=360)
+        raw, engine_used = run_vision_model(image_path, vlm_prompt)
+        if not raw:
+            return {"status": "no_vlm", "narrative": "", "candidates": [], "confidence_tier": "Low", "visual_evidence": "", "engine": engine_used}
+
         parsed = {
             "status": "ok",
             "narrative": raw,
             "candidates": [],
-            "confidence_tier": "Regional Biome",
+            "confidence_tier": "Regional Area",
             "visual_evidence": "",
-            "engine": MODEL_ID
+            "engine": engine_used
         }
 
         buf = {"LANDMARKS_DESCRIPTION": [], "TOP_CANDIDATES": [], "CONFIDENCE_TIER": [], "VISUAL_EVIDENCE": []}
         current_key = None
         for line in raw.splitlines():
             clean = line.strip()
-            matched_header = False
+            matched = False
             for key in buf:
                 if clean.upper().startswith(key + ":"):
                     current_key = key
                     val = clean.split(":", 1)[1].strip()
                     if val:
                         buf[key].append(val)
-                    matched_header = True
+                    matched = True
                     break
-            if not matched_header and current_key and clean:
+            if not matched and current_key and clean:
                 buf[current_key].append(clean)
 
         if buf["LANDMARKS_DESCRIPTION"]:
@@ -181,20 +215,21 @@ def analyze_scene_and_geolocate_vlm(image_path: str, user_prompt: str, gis_conte
 
 def describe_bitemporal_vlm(before_path: str, after_path: str, user_prompt: str) -> str:
     try:
-        img1 = Image.open(before_path).convert("RGB").resize((384, 384))
-        img2 = Image.open(after_path).convert("RGB").resize((384, 384))
-        combined = Image.new("RGB", (768, 384))
+        img1 = Image.open(before_path).convert("RGB").resize((450, 450))
+        img2 = Image.open(after_path).convert("RGB").resize((450, 450))
+        combined = Image.new("RGB", (900, 450))
         combined.paste(img1, (0, 0))
-        combined.paste(img2, (384, 0))
+        combined.paste(img2, (450, 0))
         os.makedirs("outputs", exist_ok=True)
-        pair_path = "outputs/tmp_vlm_pair.png"
-        combined.save(pair_path)
+        pair_path = "outputs/tmp_vlm_pair.jpg"
+        combined.save(pair_path, format="JPEG", quality=88)
 
         vlm_prompt = (
-            "The left half is the EARLIER satellite image (Before) and the right half is the NEWER image (After). "
-            f"Answer in 4 plain-English sentences: '{user_prompt}'. "
-            "Describe every visible change—new buildings, road expansions, water level shifts, or land clearing—between the left and right views."
+            "The left half is the EARLIER image (Before) and the right half is the NEWER image (After). "
+            f"Answer in 4 specific plain-English sentences: '{user_prompt}'. "
+            "Describe exact differences visible between the left and right images—such as new structures, cleared land, road changes, or water-level shifts."
         )
-        return run_qwen_vlm(pair_path, vlm_prompt, max_new_tokens=240)
+        out, _ = run_vision_model(pair_path, vlm_prompt)
+        return out
     except Exception:
         return ""
