@@ -19,7 +19,7 @@ try:
 except Exception:
     _OCR = None
 
-geolocator = Nominatim(user_agent="satquery_dhvani_satgeo_v6")
+geolocator = Nominatim(user_agent="satquery_dhvani_satgeo_v7")
 INDEX_DIR = "data/reference_tiles"
 INDEX_META = os.path.join(INDEX_DIR, "index.json")
 
@@ -27,19 +27,26 @@ _GEOCLIP_MODEL = None
 _CLIP_MODEL = None
 _CLIP_PROCESSOR = None
 
+def _unwrap_tensor(out):
+    if isinstance(out, torch.Tensor):
+        return out
+    if hasattr(out, "pooler_output") and out.pooler_output is not None:
+        return out.pooler_output
+    if hasattr(out, "image_embeds") and out.image_embeds is not None:
+        return out.image_embeds
+    return out[0]
+
 def _get_geoclip():
     global _GEOCLIP_MODEL
     if _GEOCLIP_MODEL is None:
         from transformers import CLIPModel
-        _orig_get_img_feats = CLIPModel.get_image_features
-        def _tensor_get_img_feats(self, *args, **kwargs):
-            out = _orig_get_img_feats(self, *args, **kwargs)
-            if isinstance(out, torch.Tensor):
-                return out
-            if hasattr(out, "pooler_output"):
-                return out.pooler_output
-            return out[0]
-        CLIPModel.get_image_features = _tensor_get_img_feats
+        if not getattr(CLIPModel.get_image_features, "_patched_tensor", False):
+            orig_fn = CLIPModel.get_image_features
+            def patched_fn(self, *args, **kwargs):
+                return _unwrap_tensor(orig_fn(self, *args, **kwargs))
+            patched_fn._patched_tensor = True
+            CLIPModel.get_image_features = patched_fn
+
         from geoclip import GeoCLIP
         _GEOCLIP_MODEL = GeoCLIP()
         _GEOCLIP_MODEL.eval()
@@ -64,9 +71,7 @@ def _embed_image(image_path: str) -> torch.Tensor:
     img = Image.open(image_path).convert("RGB")
     inputs = processor(images=img, return_tensors="pt")
     with torch.no_grad():
-        feats = model.get_image_features(**inputs)
-        if not isinstance(feats, torch.Tensor):
-            feats = getattr(feats, "pooler_output", feats[0])
+        feats = _unwrap_tensor(model.get_image_features(**inputs))
         return F.normalize(feats, dim=-1)
 
 def add_reference_tile(image_path: str, place_name: str, lat: float, lon: float, notes: str = "") -> dict:
@@ -195,7 +200,6 @@ def _extract_ocr_location(image_path: str, region_hint: str = ""):
     return None
 
 def _format_regional_address(rev) -> str:
-    """Extracts clean City / District / State / Country without hallucinated street/school names."""
     if not rev:
         return ""
     addr = rev.raw.get("address", {})
@@ -254,7 +258,7 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             "visual_clues": ocr_hit["clues"]
         }
 
-    # 4. Custom Indexed Reference Tiles (Exact Visual Site Match)
+    # 4. Custom Indexed Reference Tiles
     tile_hit = _search_reference_tiles(image_path, min_similarity=0.76)
     if tile_hit:
         return {
@@ -272,10 +276,8 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
         clip_model, clip_proc = _get_clip()
         img_rgb = Image.open(image_path).convert("RGB")
 
-        # Pull top-100 candidate coordinates so regional filtering has dense coverage
         top_gps, top_probs = geo_model.predict(image_path, top_k=100)
 
-        # Deduplicate into distinct ~25km spatial clusters (top 8 unique regions)
         clusters = []
         for idx in range(len(top_gps)):
             lat = float(top_gps[idx][0])
@@ -287,7 +289,6 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             if len(clusters) >= 8:
                 break
 
-        # Reverse-geocode cluster centers at city/region zoom (zoom=10 prevents fake street/school names)
         candidates = []
         hint_lower = region_hint.strip().lower()
         for c in clusters:
@@ -309,7 +310,6 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             if scoped:
                 candidates = scoped
             else:
-                # Direct geocode fallback if hint wasn't in top-100 clusters
                 loc = geolocator.geocode(region_hint.strip(), language="en", timeout=5)
                 if loc:
                     candidates.insert(0, {
@@ -319,7 +319,6 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
                         "geo_prob": 0.5
                     })
 
-        # Re-rank candidate regions with overhead-satellite-phrased StreetCLIP prompts
         if len(candidates) > 1 and clip_model is not None:
             prompts = [f"Overhead satellite imagery of {c['name']}" for c in candidates]
             inp = clip_proc(text=prompts, images=img_rgb, return_tensors="pt", padding=True)
@@ -339,10 +338,7 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             "latitude": best["lat"],
             "longitude": best["lon"],
             "confidence": f"{round(best.get('combined', best['geo_prob']) * 100, 1)}% regional confidence",
-            "visual_clues": (
-                f"Matched overhead coastal/water-urban structure ({scene_clues}){alt_str}. "
-                "Tip: For pinpoint site accuracy on unlabeled screenshots, add a Region Hint or save the tile in 'Custom Reference Tiles'."
-            )
+            "visual_clues": f"Matched overhead terrain/water-urban structure ({scene_clues}){alt_str}."
         }
     except Exception as e:
         return {
