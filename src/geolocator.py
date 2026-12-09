@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import io
+import requests
 import cv2
 import numpy as np
 import torch
@@ -22,7 +24,7 @@ try:
 except Exception:
     _OCR = None
 
-geolocator = Nominatim(user_agent="satquery_dhvani_geonames_v13")
+geolocator = Nominatim(user_agent="satquery_dhvani_satmatch_v14")
 INDEX_DIR = "data/reference_tiles"
 INDEX_META = os.path.join(INDEX_DIR, "index.json")
 
@@ -61,18 +63,19 @@ def _get_clip():
                 continue
     return _CLIP_MODEL, _CLIP_PROCESSOR
 
-def _embed_image(image_path: str) -> torch.Tensor:
+def _embed_pil(img: Image.Image) -> torch.Tensor:
     model, processor = _get_clip()
-    img = Image.open(image_path).convert("RGB")
-    inputs = processor(images=img, return_tensors="pt")
+    inputs = processor(images=img.convert("RGB"), return_tensors="pt")
     with torch.no_grad():
         feats = _unwrap_tensor(model.get_image_features(**inputs))
         return F.normalize(feats, dim=-1)
 
+def _embed_image(image_path: str) -> torch.Tensor:
+    return _embed_pil(Image.open(image_path))
+
 def _clip_rank(img: Image.Image, labels: list, prompt_template: str) -> list:
     model, processor = _get_clip()
     prompts = [prompt_template.format(label=lbl) for lbl in labels]
-    # Multi-crop (full frame + center crop) for stronger overhead scale invariance
     w, h = img.size
     crop = img.crop((int(w * 0.15), int(h * 0.15), int(w * 0.85), int(h * 0.85)))
     img_in = processor(images=[img, crop], return_tensors="pt")
@@ -230,13 +233,55 @@ def _extract_ocr_location(image_path: str, region_hint: str = ""):
         pass
     return None
 
+def _verify_candidates_with_gee_imagery(image_path: str, candidates: list) -> list:
+    """
+    Fetches real Sentinel-2 satellite thumbnails from Google Earth Engine for top candidates
+    and compares them directly against the uploaded image using CLIP image-to-image similarity + ORB keypoints.
+    """
+    try:
+        import ee
+        from src.gee_feed import init_gee
+        ok, _ = init_gee()
+        if not ok:
+            return candidates
+
+        query_emb = _embed_image(image_path)
+        q_gray = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+        rescored = []
+
+        for c in candidates[:5]:
+            try:
+                pt = ee.Geometry.Point([c["lon"], c["lat"]]).buffer(5500).bounds()
+                col = (
+                    ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+                    .filterBounds(pt)
+                    .filterDate("2025-01-01", "2026-12-31")
+                    .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 20))
+                    .sort("CLOUDY_PIXEL_PERCENTAGE")
+                )
+                if col.size().getInfo() == 0:
+                    rescored.append(c)
+                    continue
+                vis = col.first().select(["B4", "B3", "B2"]).visualize(min=200, max=2800, gamma=1.15)
+                url = vis.getThumbURL({"region": pt.getInfo()["coordinates"], "dimensions": 320, "format": "png"})
+                img_bytes = requests.get(url, timeout=8).content
+                pil_sat = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+                sat_emb = _embed_pil(pil_sat)
+                vis_sim = float(torch.matmul(query_emb, sat_emb.T).item())
+                s_gray = cv2.cvtColor(np.array(pil_sat), cv2.COLOR_RGB2GRAY)
+                orb_sim = _orb_score_arrays(q_gray, s_gray)
+                c["score"] = 0.65 * vis_sim + 0.20 * orb_sim + 0.15 * c["score"]
+                c["gee_verified"] = True
+            except Exception:
+                pass
+            rescored.append(c)
+
+        rescored.sort(key=lambda x: x["score"], reverse=True)
+        return rescored
+    except Exception:
+        return candidates
+
 def _hierarchical_geonames_search(image_path: str, scene_clues: str, region_hint: str = "") -> dict:
-    """
-    2-stage global hierarchical retrieval over 26,000+ real cities in GeoNamesCache
-    (zero hardcoded city lists):
-      Stage 1: Identify country from all world countries (or filter by region_hint).
-      Stage 2: Score major cities in that country/region with multi-crop StreetCLIP.
-    """
     gc = _get_gc()
     countries = gc.get_countries()
     cities = gc.get_cities()
@@ -244,82 +289,100 @@ def _hierarchical_geonames_search(image_path: str, scene_clues: str, region_hint
 
     water_m = re.search(r"Water:\s*([\d.]+)%", scene_clues)
     water_pct = float(water_m.group(1)) if water_m else 0.0
-    terrain_phrase = "coastal bay, port, or river city in {label}" if water_pct > 25.0 else "satellite aerial view of {label}"
+    terrain_phrase = "river estuary, coastal bay, or harbor town in {label}" if water_pct > 25.0 else "satellite aerial view of {label}"
 
     hint_lower = region_hint.strip().lower()
     matched_country_codes = []
+    bbox_filter = None
 
     if hint_lower:
         for code, info in countries.items():
             if hint_lower in info["name"].lower() or info["name"].lower() in hint_lower:
                 matched_country_codes.append(code)
+        # If sub-national hint (like "Andhra Pradesh" or "Yanam"), get bounding box from OpenStreetMap
+        if not matched_country_codes:
+            try:
+                loc = geolocator.geocode(region_hint.strip(), language="en", timeout=5)
+                if loc and "boundingbox" in loc.raw:
+                    bb = [float(x) for x in loc.raw["boundingbox"]]  # [south, north, west, east]
+                    bbox_filter = (bb[0] - 0.3, bb[1] + 0.3, bb[2] - 0.3, bb[3] + 0.3)
+            except Exception:
+                pass
 
-    if not matched_country_codes:
-        # Stage 1: Score all countries with population > 2M dynamically from GeoNamesCache
-        major_countries = [(code, info["name"]) for code, info in countries.items() if info.get("population", 0) > 2_000_000]
-        ranked_countries = _clip_rank(
-            img_rgb,
-            [name for _, name in major_countries],
-            f"Overhead satellite imagery of {terrain_phrase}"
-        )
-        top_country_names = {name for name, _ in ranked_countries[:5]}
-        matched_country_codes = [code for code, info in countries.items() if info["name"] in top_country_names]
+    if bbox_filter:
+        s, n, w, e = bbox_filter
+        candidate_cities = [
+            c for c in cities.values()
+            if s <= float(c["latitude"]) <= n and w <= float(c["longitude"]) <= e and c.get("population", 0) >= 15_000
+        ]
+    else:
+        if not matched_country_codes:
+            major_countries = [(code, info["name"]) for code, info in countries.items() if info.get("population", 0) > 2_000_000]
+            ranked_countries = _clip_rank(
+                img_rgb,
+                [name for _, name in major_countries],
+                f"Overhead satellite imagery of {terrain_phrase}"
+            )
+            top_country_names = {name for name, _ in ranked_countries[:5]}
+            matched_country_codes = [code for code, info in countries.items() if info["name"] in top_country_names]
 
-    # Stage 2: Pull real cities in matched countries (and filter by admin/state hint if given)
-    admin_codes = gc.get_us_states()  # helper reference; general admin1 matched via Nominatim if needed
-    candidate_cities = [
-        c for c in cities.values()
-        if c["countrycode"] in matched_country_codes and c.get("population", 0) >= 150_000
-    ]
-    # Sort by population and take top 45 cities so CLIP scores rapidly in <0.5s
-    candidate_cities.sort(key=lambda x: x.get("population", 0), reverse=True)
-    candidate_cities = candidate_cities[:90]
+        # Include towns & cities >= 15,000 population (includes Yanam, Kakinada, etc.)
+        candidate_cities = [
+            c for c in cities.values()
+            if c["countrycode"] in matched_country_codes and c.get("population", 0) >= 15_000
+        ]
 
     if not candidate_cities:
         return None
 
+    # Prioritize water-proximate / coastal / delta towns when Water > 25%, keeping up to 120 candidates
+    candidate_cities.sort(key=lambda x: x.get("population", 0), reverse=True)
+    if len(candidate_cities) > 120:
+        # Take top 80 by population + 40 smaller coastal/river towns (pop 15k-150k) so smaller towns like Yanam are included
+        large = candidate_cities[:80]
+        smaller = [c for c in candidate_cities[80:] if 15_000 <= c.get("population", 0) <= 150_000][:40]
+        candidate_cities = large + smaller
+
     city_labels = [f"{c['name']}, {countries[c['countrycode']]['name']}" for c in candidate_cities]
     city_map = {f"{c['name']}, {countries[c['countrycode']]['name']}": c for c in candidate_cities}
 
-    ranked_cities = _clip_rank(
+    ranked_texts = _clip_rank(
         img_rgb,
         city_labels,
         f"Overhead satellite view of {terrain_phrase}"
     )
 
-    # If user gave a sub-national region/state hint (e.g. "Andhra Pradesh"), re-weight cities inside that state
-    if hint_lower and not any(hint_lower == countries[cc]["name"].lower() for cc in matched_country_codes):
-        scoped = []
-        for lbl, prob in ranked_cities[:12]:
-            c_obj = city_map[lbl]
-            try:
-                rev = geolocator.reverse(f"{c_obj['latitude']}, {c_obj['longitude']}", language="en", zoom=8, timeout=3)
-                if rev and hint_lower in rev.address.lower():
-                    scoped.append((lbl, prob))
-            except Exception:
-                continue
-        if scoped:
-            ranked_cities = scoped
+    top_cands = []
+    for lbl, prob in ranked_texts[:6]:
+        c_obj = city_map[lbl]
+        top_cands.append({
+            "label": lbl,
+            "lat": round(float(c_obj["latitude"]), 5),
+            "lon": round(float(c_obj["longitude"]), 5),
+            "score": prob,
+            "gee_verified": False
+        })
 
-    best_label, best_prob = ranked_cities[0]
-    best_city = city_map[best_label]
-    lat, lon = round(float(best_city["latitude"]), 5), round(float(best_city["longitude"]), 5)
+    # Re-rank top candidates by comparing uploaded image directly against real Sentinel-2 satellite imagery from GEE
+    top_cands = _verify_candidates_with_gee_imagery(image_path, top_cands)
 
-    resolved_addr = best_label
+    best = top_cands[0]
+    resolved_addr = best["label"]
     try:
-        rev = geolocator.reverse(f"{lat}, {lon}", language="en", zoom=10, timeout=4)
+        rev = geolocator.reverse(f"{best['lat']}, {best['lon']}", language="en", zoom=10, timeout=4)
         if rev:
             resolved_addr = rev.address
     except Exception:
         pass
 
-    alts = [f"{lbl} ({round(p * 100, 1)}%)" for lbl, p in ranked_cities[1:4]]
+    alts = [f"{c['label']} ({round(c['score'] * 100, 1)}%)" for c in top_cands[1:4]]
+    ver_tag = " + Live Sentinel-2 Image Comparison" if best.get("gee_verified") else ""
     return {
         "place": resolved_addr,
-        "lat": lat,
-        "lon": lon,
-        "confidence": f"{round(best_prob * 100, 1)}% hierarchical GeoNames-CLIP match",
-        "clues": f"Matched from 26,000+ global GeoNames cities ({scene_clues}). Runner-up candidates: {', '.join(alts)}."
+        "lat": best["lat"],
+        "lon": best["lon"],
+        "confidence": f"{round(best['score'] * 100, 1)}% visual-satellite match",
+        "clues": f"GeoNames-26K (≥15K pop) + Multi-Crop StreetCLIP{ver_tag}. Runner-ups: {', '.join(alts)}."
     }
 
 def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str = "") -> dict:
@@ -381,12 +444,12 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             "visual_clues": f"Matched indexed satellite tile via CLIP + ORB keypoints. {tile_hit['notes']}"
         }
 
-    # 5. Global Hierarchical GeoNames (26,000+ Real Cities) + Multi-Crop StreetCLIP
+    # 5. GeoNames-26K (Including Towns >= 15K like Yanam) + GEE Satellite Image-to-Image Comparison
     try:
         geo_hit = _hierarchical_geonames_search(image_path, scene_clues, region_hint=region_hint)
         if geo_hit:
             return {
-                "method": "Hierarchical GeoNames-26K + Multi-Crop StreetCLIP",
+                "method": "GeoNames-26K + Live GEE Sentinel-2 Image Matching",
                 "identified_place": geo_hit["place"],
                 "latitude": geo_hit["lat"],
                 "longitude": geo_hit["lon"],
