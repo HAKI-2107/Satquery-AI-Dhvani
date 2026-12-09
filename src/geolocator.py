@@ -19,28 +19,21 @@ try:
 except Exception:
     _OCR = None
 
-geolocator = Nominatim(user_agent="satquery_dhvani_geo_v3")
+geolocator = Nominatim(user_agent="satquery_dhvani_geoclip_v5")
 INDEX_DIR = "data/reference_tiles"
 INDEX_META = os.path.join(INDEX_DIR, "index.json")
 
-# Real visual-geographic profiles used only when user supplies a region hint or when reference index is empty
-LANDMARK_PROFILES = [
-    ("Hussain Sagar Lake, Hyderabad, Telangana", "Hyderabad", "aerial satellite view of a large urban lake surrounded by dense city grid, roads, and railway tracks"),
-    ("Durgam Cheruvu & HITEC City, Hyderabad, Telangana", "Hyderabad", "satellite view of modern high-rise buildings, flyovers, and a rocky lake surrounded by urban blocks"),
-    ("Musi River & Old City, Hyderabad, Telangana", "Hyderabad", "satellite view of a river channel winding through dense historic urban blocks with multiple bridges"),
-    ("Osman Sagar Reservoir, Hyderabad, Telangana", "Hyderabad", "satellite image of a large dam and water reservoir bordered by green terrain and roads"),
-    ("Himayat Sagar Reservoir, Hyderabad, Telangana", "Hyderabad", "satellite image of a wide reservoir water body next to a major highway corridor"),
-    ("Rajiv Gandhi International Airport, Shamshabad, Hyderabad", "Hyderabad", "aerial satellite view of long parallel airport runways, taxiways, and terminal aprons"),
-    ("Visakhapatnam Port & Coastline, Andhra Pradesh", "Andhra Pradesh", "aerial satellite view of a coastal seaport, harbor breakwaters, ships, and coastal hills"),
-    ("Mumbai Harbor & Peninsula, Maharashtra", "Mumbai", "densely built coastal city peninsula with harbor docks and curved seafront"),
-    ("Bengaluru Urban & Bellandur Lake, Karnataka", "Bengaluru", "dense urban neighborhood grid with ring roads and a large urban lake"),
-    ("Chennai Port & Marina Coast, Tamil Nadu", "Chennai", "straight sandy coastline next to harbor breakwaters and dense urban grid"),
-    ("New Delhi & Yamuna River, Delhi", "Delhi", "wide green avenues, radial roundabouts, and a river flowing past dense urban blocks"),
-    ("Kolkata & Hooghly River, West Bengal", "Kolkata", "wide river with steel bridges cutting through dense urban neighborhoods"),
-]
-
+_GEOCLIP_MODEL = None
 _CLIP_MODEL = None
 _CLIP_PROCESSOR = None
+
+def _get_geoclip():
+    global _GEOCLIP_MODEL
+    if _GEOCLIP_MODEL is None:
+        from geoclip import GeoCLIP
+        _GEOCLIP_MODEL = GeoCLIP()
+        _GEOCLIP_MODEL.eval()
+    return _GEOCLIP_MODEL
 
 def _get_clip():
     global _CLIP_MODEL, _CLIP_PROCESSOR
@@ -94,7 +87,7 @@ def list_reference_tiles() -> list:
     with open(INDEX_META, "r", encoding="utf-8") as f:
         return json.load(f)
 
-def _search_reference_tiles(image_path: str, min_similarity: float = 0.72):
+def _search_reference_tiles(image_path: str, min_similarity: float = 0.75):
     records = list_reference_tiles()
     if not records:
         return None
@@ -234,61 +227,64 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             "visual_clues": ocr_hit["clues"]
         }
 
-    # 4. Image-to-Image Reference Tile Retrieval
-    tile_hit = _search_reference_tiles(image_path, min_similarity=0.72)
+    # 4. Custom Indexed Reference Tiles
+    tile_hit = _search_reference_tiles(image_path, min_similarity=0.75)
     if tile_hit:
         return {
-            "method": "Visual Tile Embedding Match (Image-to-Image)",
+            "method": "Visual Tile Embedding Match",
             "identified_place": tile_hit["place"],
             "latitude": tile_hit["lat"],
             "longitude": tile_hit["lon"],
             "confidence": f"{tile_hit['score']}% visual match",
-            "visual_clues": f"Matched indexed satellite reference tile. {tile_hit['notes']}"
+            "visual_clues": f"Matched indexed reference tile. {tile_hit['notes']}"
         }
 
-    # 5. Region-Scoped CLIP Visual Landmark Retrieval
+    # 5. Direct Global Neural Coordinate Prediction (GeoCLIP)
     try:
-        model, processor = _get_clip()
-        image = Image.open(image_path).convert("RGB")
-        pool = LANDMARK_PROFILES
-        if region_hint:
-            scoped = [p for p in LANDMARK_PROFILES if region_hint.lower() in p[0].lower() or region_hint.lower() in p[1].lower()]
-            if scoped:
-                pool = scoped
+        model = _get_geoclip()
+        top_pred_gps, top_pred_prob = model.predict(image_path, top_k=5)
 
-        texts = [desc for _, _, desc in pool]
-        inputs = processor(text=texts, images=image, return_tensors="pt", padding=True)
-        with torch.no_grad():
-            outputs = model(**inputs)
-            probs = outputs.logits_per_image.softmax(dim=1)[0]
+        chosen_idx = 0
+        # If user gave an optional region hint, prefer the top candidate matching that region
+        if region_hint.strip():
+            hint_lower = region_hint.strip().lower()
+            for idx in range(len(top_pred_gps)):
+                c_lat = float(top_pred_gps[idx][0])
+                c_lon = float(top_pred_gps[idx][1])
+                try:
+                    rev = geolocator.reverse(f"{c_lat}, {c_lon}", language="en", timeout=4)
+                    if rev and hint_lower in rev.address.lower():
+                        chosen_idx = idx
+                        break
+                except Exception:
+                    continue
 
-        best_idx = int(torch.argmax(probs).item())
-        best_place, _, best_desc = pool[best_idx]
-        best_score = round(float(probs[best_idx]) * 100, 1)
+        lat = round(float(top_pred_gps[chosen_idx][0]), 5)
+        lon = round(float(top_pred_gps[chosen_idx][1]), 5)
+        prob_pct = round(float(top_pred_prob[chosen_idx]) * 100, 1)
 
-        lat, lon, resolved_name = None, None, best_place
+        resolved_name = f"Coordinates ({lat}, {lon})"
         try:
-            loc = geolocator.geocode(best_place, language="en", timeout=5)
+            loc = geolocator.reverse(f"{lat}, {lon}", language="en", timeout=5)
             if loc:
-                lat, lon = round(loc.latitude, 5), round(loc.longitude, 5)
                 resolved_name = loc.address
         except Exception:
             pass
 
         return {
-            "method": f"CLIP Visual Retrieval ({'Scoped: ' + region_hint if region_hint else 'Candidate Landmarks'})",
+            "method": "GeoCLIP Global Visual Geolocalization",
             "identified_place": resolved_name,
             "latitude": lat,
             "longitude": lon,
-            "confidence": f"{best_score}% visual match",
-            "visual_clues": f"Matched visual structure: {best_desc}. (Tip: Index custom tiles for exact site locking.)"
+            "confidence": f"{prob_pct}% spatial probability",
+            "visual_clues": f"Predicted directly from terrain, river geometry, and settlement structure ({scene_clues})."
         }
     except Exception as e:
         return {
-            "method": "Fallback",
+            "method": "GeoCLIP Fallback",
             "identified_place": "Unresolved",
             "latitude": None,
             "longitude": None,
             "confidence": "Low",
-            "visual_clues": f"Visual encoder unavailable: {e}"
+            "visual_clues": f"Geolocalization error: {e}"
         }
