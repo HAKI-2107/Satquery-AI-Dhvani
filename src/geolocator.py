@@ -30,6 +30,12 @@ _CLIP_PROCESSOR = None
 def _get_geoclip():
     global _GEOCLIP_MODEL
     if _GEOCLIP_MODEL is None:
+        from transformers import CLIPModel
+        _orig_get_img_feats = CLIPModel.get_image_features
+        def _tensor_get_img_feats(self, *args, **kwargs):
+            out = _orig_get_img_feats(self, *args, **kwargs)
+            return out if isinstance(out, torch.Tensor) else getattr(out, "pooler_output", out[0])
+        CLIPModel.get_image_features = _tensor_get_img_feats
         from geoclip import GeoCLIP
         _GEOCLIP_MODEL = GeoCLIP()
         _GEOCLIP_MODEL.eval()
