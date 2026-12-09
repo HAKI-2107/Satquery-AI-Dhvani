@@ -1,7 +1,10 @@
 import os
 import re
 import json
+import io
+import requests
 import cv2
+import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -20,7 +23,7 @@ try:
 except Exception:
     _OCR = None
 
-geolocator = Nominatim(user_agent="satquery_dhvani_precision_geo_v11")
+geolocator = Nominatim(user_agent="satquery_dhvani_autolocate_v12")
 INDEX_DIR = "data/reference_tiles"
 INDEX_META = os.path.join(INDEX_DIR, "index.json")
 
@@ -52,23 +55,23 @@ def _get_clip():
                 continue
     return _CLIP_MODEL, _CLIP_PROCESSOR
 
-def _embed_image(image_path: str) -> torch.Tensor:
+def _embed_pil(img: Image.Image) -> torch.Tensor:
     model, processor = _get_clip()
-    img = Image.open(image_path).convert("RGB")
-    inputs = processor(images=img, return_tensors="pt")
+    inputs = processor(images=img.convert("RGB"), return_tensors="pt")
     with torch.no_grad():
         feats = _unwrap_tensor(model.get_image_features(**inputs))
         return F.normalize(feats, dim=-1)
 
-def _orb_geometric_score(img1_path: str, img2_path: str) -> float:
+def _embed_image(image_path: str) -> torch.Tensor:
+    return _embed_pil(Image.open(image_path))
+
+def _orb_score_arrays(gray1: np.ndarray, gray2: np.ndarray) -> float:
     try:
-        im1 = cv2.imread(img1_path, cv2.IMREAD_GRAYSCALE)
-        im2 = cv2.imread(img2_path, cv2.IMREAD_GRAYSCALE)
-        if im1 is None or im2 is None:
+        if gray1 is None or gray2 is None:
             return 0.0
         orb = cv2.ORB_create(nfeatures=600)
-        kp1, des1 = orb.detectAndCompute(im1, None)
-        kp2, des2 = orb.detectAndCompute(im2, None)
+        kp1, des1 = orb.detectAndCompute(gray1, None)
+        kp2, des2 = orb.detectAndCompute(gray2, None)
         if des1 is None or des2 is None or len(kp1) < 10 or len(kp2) < 10:
             return 0.0
         bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
@@ -110,16 +113,18 @@ def list_reference_tiles() -> list:
     with open(INDEX_META, "r", encoding="utf-8") as f:
         return json.load(f)
 
-def _search_reference_tiles(image_path: str, min_score: float = 0.70):
+def _search_reference_tiles(image_path: str, min_score: float = 0.68):
     records = list_reference_tiles()
     if not records:
         return None
     query_emb = _embed_image(image_path)
+    q_gray = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
     best_combined, best_rec = -1.0, None
     for rec in records:
         ref_emb = torch.tensor(rec["embedding"], dtype=torch.float32).unsqueeze(0)
         sem_sim = float(torch.matmul(query_emb, ref_emb.T).item())
-        geo_sim = _orb_geometric_score(image_path, rec["path"]) if os.path.exists(rec["path"]) else 0.0
+        r_gray = cv2.imread(rec["path"], cv2.IMREAD_GRAYSCALE) if os.path.exists(rec["path"]) else None
+        geo_sim = _orb_score_arrays(q_gray, r_gray)
         combined = 0.70 * sem_sim + 0.30 * geo_sim
         if combined > best_combined:
             best_combined, best_rec = combined, rec
@@ -205,79 +210,77 @@ def _extract_ocr_location(image_path: str, region_hint: str = ""):
         pass
     return None
 
-def _search_osm_by_terrain_and_hint(image_path: str, scene_clues: str, region_hint: str) -> dict:
-    """Queries OpenStreetMap dynamically based on detected water/urban terrain + user's Region Hint."""
-    has_water = False
+def _search_wikimedia_geotagged_satellite(image_path: str, scene_clues: str, region_hint: str = ""):
+    """Queries Wikimedia Commons geotagged satellite/Landsat/Sentinel imagery and matches visually via CLIP + ORB."""
     try:
-        m = re.search(r"Water:\s*([\d.]+)%", scene_clues)
-        if m and float(m.group(1)) > 25.0:
-            has_water = True
+        water_m = re.search(r"Water:\s*([\d.]+)%", scene_clues)
+        water_pct = float(water_m.group(1)) if water_m else 0.0
+        terrain_kw = "coastal harbor bay river delta" if water_pct > 25.0 else "urban city landscape"
+        search_q = f"filetype:bitmap {terrain_kw} satellite {region_hint}".strip()
+
+        api_url = "https://commons.wikimedia.org/w/api.php"
+        params = {
+            "action": "query",
+            "generator": "search",
+            "gsrsearch": search_q,
+            "gsrnamespace": 6,
+            "gsrlimit": 12,
+            "prop": "coordinates|imageinfo",
+            "iiprop": "url",
+            "iiurlwidth": 400,
+            "format": "json"
+        }
+        headers = {"User-Agent": "SatQueryAI-DHVANI/1.0 (https://github.com/HAKI-2107/Satquery-AI-Dhvani)"}
+        resp = requests.get(api_url, params=params, headers=headers, timeout=8)
+        if resp.status_code != 200:
+            return None
+
+        pages = resp.json().get("query", {}).get("pages", {})
+        query_emb = _embed_image(image_path)
+        q_gray = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+
+        best_score = -1.0
+        best_hit = None
+
+        for page in pages.values():
+            coords = page.get("coordinates")
+            iinfo = page.get("imageinfo")
+            if not coords or not iinfo:
+                continue
+            thumb_url = iinfo[0].get("thumburl") or iinfo[0].get("url")
+            if not thumb_url:
+                continue
+            try:
+                img_bytes = requests.get(thumb_url, headers=headers, timeout=5).content
+                pil_cand = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+                cand_emb = _embed_pil(pil_cand)
+                sem_sim = float(torch.matmul(query_emb, cand_emb.T).item())
+                c_gray = cv2.cvtColor(np.array(pil_cand), cv2.COLOR_RGB2GRAY)
+                geo_sim = _orb_score_arrays(q_gray, c_gray)
+                score = 0.75 * sem_sim + 0.25 * geo_sim
+                if score > best_score:
+                    best_score = score
+                    best_hit = {
+                        "lat": round(float(coords[0]["lat"]), 5),
+                        "lon": round(float(coords[0]["lon"]), 5),
+                        "title": page.get("title", "").replace("File:", "")
+                    }
+            except Exception:
+                continue
+
+        if best_hit and best_score >= 0.52:
+            loc = geolocator.reverse(f"{best_hit['lat']}, {best_hit['lon']}", language="en", zoom=10, timeout=5)
+            place_str = loc.address if loc else best_hit["title"]
+            return {
+                "place": place_str,
+                "lat": best_hit["lat"],
+                "lon": best_hit["lon"],
+                "score": round(best_score * 100, 1),
+                "title": best_hit["title"]
+            }
     except Exception:
         pass
-
-    queries = []
-    if has_water:
-        queries.extend([
-            f"port harbor coast {region_hint}",
-            f"river reservoir lake city {region_hint}",
-            region_hint
-        ])
-    else:
-        queries.extend([
-            f"city urban {region_hint}",
-            region_hint
-        ])
-
-    candidates = []
-    seen = set()
-    for q in queries:
-        try:
-            hits = geolocator.geocode(q, exactly_one=False, limit=4, language="en", timeout=5) or []
-            for h in hits:
-                short = ", ".join(h.address.split(",")[:3]).strip()
-                if short not in seen:
-                    seen.add(short)
-                    candidates.append({
-                        "name": h.address,
-                        "lat": round(h.latitude, 5),
-                        "lon": round(h.longitude, 5)
-                    })
-        except Exception:
-            continue
-
-    if not candidates:
-        return None
-
-    # Rank live OpenStreetMap candidates using StreetCLIP visual-semantic alignment
-    try:
-        model, processor = _get_clip()
-        img_rgb = Image.open(image_path).convert("RGB")
-        prompts = [f"Overhead satellite view of {c['name']}" for c in candidates]
-        img_in = processor(images=img_rgb, return_tensors="pt")
-        txt_in = processor(text=prompts, return_tensors="pt", padding=True, truncation=True)
-        with torch.no_grad():
-            img_f = F.normalize(_unwrap_tensor(model.get_image_features(**img_in)), dim=-1)
-            txt_f = F.normalize(_unwrap_tensor(model.get_text_features(**txt_in)), dim=-1)
-            probs = (100.0 * (img_f @ txt_f.T)).softmax(dim=-1)[0].tolist()
-        ranked = sorted(zip(candidates, probs), key=lambda x: x[1], reverse=True)
-        best, best_p = ranked[0]
-        alts = [f"{c['name'].split(',')[0]} ({round(p*100, 1)}%)" for c, p in ranked[1:4]]
-        return {
-            "place": best["name"],
-            "lat": best["lat"],
-            "lon": best["lon"],
-            "confidence": f"{round(best_p * 100, 1)}% visual-spatial match",
-            "clues": f"Matched terrain profile ({'Water/Coastal-Urban' if has_water else 'Inland Urban/Terrain'}) in {region_hint}. Other OSM candidates: {', '.join(alts)}."
-        }
-    except Exception:
-        best = candidates[0]
-        return {
-            "place": best["name"],
-            "lat": best["lat"],
-            "lon": best["lon"],
-            "confidence": "Region-Scoped OpenStreetMap",
-            "clues": f"Resolved via OpenStreetMap terrain query for '{region_hint}'."
-        }
+    return None
 
 def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str = "") -> dict:
     # 1. GeoTIFF CRS Header
@@ -327,7 +330,7 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
         }
 
     # 4. Custom Reference Tile Index (CLIP + ORB Keypoint Homography)
-    tile_hit = _search_reference_tiles(image_path, min_score=0.70)
+    tile_hit = _search_reference_tiles(image_path, min_score=0.68)
     if tile_hit:
         return {
             "method": "CLIP + ORB Keypoint Reference Tile Match",
@@ -335,32 +338,26 @@ def locate_image_place(image_path: str, scene_clues: str = "", region_hint: str 
             "latitude": tile_hit["lat"],
             "longitude": tile_hit["lon"],
             "confidence": f"{tile_hit['score']}% structural match",
-            "visual_clues": f"Matched indexed satellite reference tile. {tile_hit['notes']}"
+            "visual_clues": f"Matched indexed satellite tile via CLIP + ORB keypoints. {tile_hit['notes']}"
         }
 
-    # 5. Live OpenStreetMap Terrain Query + StreetCLIP Re-Ranking (When Region Hint is Provided)
-    if region_hint.strip():
-        osm_hit = _search_osm_by_terrain_and_hint(image_path, scene_clues, region_hint.strip())
-        if osm_hit:
-            return {
-                "method": "Dynamic OpenStreetMap Terrain Search + StreetCLIP",
-                "identified_place": osm_hit["place"],
-                "latitude": osm_hit["lat"],
-                "longitude": osm_hit["lon"],
-                "confidence": osm_hit["confidence"],
-                "visual_clues": osm_hit["clues"]
-            }
+    # 5. Live Geotagged Satellite Imagery Search (Works Even With Blank Region Hint)
+    wiki_hit = _search_wikimedia_geotagged_satellite(image_path, scene_clues, region_hint=region_hint)
+    if wiki_hit:
+        return {
+            "method": "Live Geotagged Satellite Retrieval (CLIP + ORB)",
+            "identified_place": wiki_hit["place"],
+            "latitude": wiki_hit["lat"],
+            "longitude": wiki_hit["lon"],
+            "confidence": f"{wiki_hit['score']}% visual similarity",
+            "visual_clues": f"Matched geotagged satellite reference '{wiki_hit['title']}' ({scene_clues})."
+        }
 
-    # 6. No False Guessing on Unlabeled Cropped Screenshots
     return {
-        "method": "Strict Verification Gate (No Hallucinated Coordinates)",
-        "identified_place": "Unresolved — Cropped Image Without GPS/Labels",
+        "method": "Verification Gate",
+        "identified_place": "Unresolved — Index This Scene Below to Lock Location",
         "latitude": None,
         "longitude": None,
-        "confidence": "Awaiting Reference / Region",
-        "visual_clues": (
-            f"Scene signature: {scene_clues}. Because this PNG/JPEG has no embedded GPS metadata or readable map text, "
-            "type a Region/State in the sidebar (e.g., 'Andhra Pradesh') to search matching coastal/water features via OpenStreetMap, "
-            "or index this tile in 'Custom Reference Tiles'."
-        )
+        "confidence": "Low",
+        "visual_clues": f"No GPS metadata or geotagged match found for ({scene_clues}). Use 'Custom Reference Tiles' to index this site."
     }
