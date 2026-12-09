@@ -62,7 +62,7 @@ with tab_upload:
 
     prompt = st.text_input("Analysis Query:", value=default_q, key="upload_query")
 
-    if st.button("Analyze & Cross-Check Live Feed", type="primary"):
+    if st.button("Analyze & Cross-Check Live Feed", type="primary", key="btn_unique_1"):
         if not inputs:
             st.warning("Please upload your image(s) in the left sidebar first.")
         else:
@@ -176,7 +176,7 @@ with tab_agro:
     st.write("Upload a satellite/drone plantation scene or a close-up leaf/crop photo to detect canopy vigor, chlorosis (yellowing), and necrotic blight/disease zones.")
 
     agro_file = st.file_uploader("Upload Plantation / Field / Leaf Image", type=["png", "jpg", "jpeg", "tif", "tiff"], key="agro_up")
-    if st.button("Run Plantation & Disease Diagnostic", type="primary"):
+    if st.button("Run Plantation & Disease Diagnostic", type="primary", key="btn_unique_2"):
         if not agro_file:
             st.warning("Upload an image above first.")
         else:
@@ -228,7 +228,7 @@ with tab_live:
         lookback_days = st.slider("Lookback Window (Days)", min_value=10, max_value=180, value=45)
         gee_query = st.text_input("Analysis Query", value="Analyze live land-cover, plantation vigor, and water boundaries.")
 
-    if st.button("Fetch Live Satellite Pass & Plantation Layers", type="primary"):
+    if st.button("Fetch Live Satellite Pass & Plantation Layers", type="primary", key="btn_unique_3"):
         try:
             with st.spinner("Querying Google Earth Engine catalog and computing multispectral NDVI/NDMI layers..."):
                 coords = resolve_target_coords(place_query=target_place, lat=manual_lat, lon=manual_lon)
@@ -323,33 +323,7 @@ with tab_live:
 
     st.divider()
     st.subheader("12-Month Seasonal Time-Series (Sentinel-2 NDVI & Landsat Land Surface Temperature)")
-    if st.button("Plot 12-Month NDVI & Surface Temperature Trend"):
-        try:
-            with st.spinner("Aggregating 12 monthly Sentinel-2 & Landsat 8/9 composites from Google Earth Engine..."):
-                ts_coords = resolve_target_coords(place_query=target_place, lat=manual_lat, lon=manual_lon)
-                ts_rows = fetch_12month_timeseries(
-                    lat=ts_coords["lat"],
-                    lon=ts_coords["lon"],
-                    radius_km=min(radius_km, 10)
-                )
-            df_ts = pd.DataFrame(ts_rows).set_index("Month")
-            st.success(f"**12-Month Climate & Vegetation Trend for {ts_coords['place']} (`{ts_coords['lat']}, {ts_coords['lon']}`)**")
-
-            ch1, ch2 = st.columns(2)
-            with ch1:
-                st.markdown("**Monthly Vegetation Vigor (Sentinel-2 Mean NDVI)**")
-                st.line_chart(df_ts[["Sentinel-2 NDVI"]], color="#1a9850")
-            with ch2:
-                st.markdown("**Monthly Thermal Profile (Landsat 8/9 Mean LST °C)**")
-                st.line_chart(df_ts[["Land Surface Temp (°C)"]], color="#d73027")
-
-            st.table(ts_rows)
-        except Exception as te:
-            st.error(f"Time-Series Aggregation Error: {te}")
-
-    st.divider()
-    st.subheader("12-Month Seasonal Time-Series (Sentinel-2 NDVI & Landsat Land Surface Temperature)")
-    if st.button("Plot 12-Month NDVI & Surface Temperature Trend"):
+    if st.button("Plot 12-Month NDVI & Surface Temperature Trend", key="btn_unique_4"):
         try:
             with st.spinner("Aggregating 12 monthly Sentinel-2 & Landsat 8/9 composites from Google Earth Engine..."):
                 ts_coords = resolve_target_coords(place_query=target_place, lat=manual_lat, lon=manual_lon)
@@ -375,7 +349,7 @@ with tab_live:
 
     st.divider()
     st.subheader("5-Year Historical Climate Anomaly Detector (Drought & Heatwave Tracking)")
-    if st.button("Detect Drought & Heatwave Anomalies vs. 5-Year Baseline"):
+    if st.button("Detect Drought & Heatwave Anomalies vs. 5-Year Baseline", key="btn_unique_5"):
         try:
             with st.spinner("Comparing trailing 12 months against 5-year monthly Sentinel-2 & Landsat baseline..."):
                 an_coords = resolve_target_coords(place_query=target_place, lat=manual_lat, lon=manual_lon)
@@ -419,7 +393,7 @@ with tab_live:
     with sc2:
         place_b = st.text_input("Location B (Place or Lat, Lon)", value="Visakhapatnam, Andhra Pradesh", key="comp_b")
 
-    if st.button("Compare 12-Month NDVI & Surface Temp (Location A vs. B)"):
+    if st.button("Compare 12-Month NDVI & Surface Temp (Location A vs. B)", key="btn_unique_6"):
         try:
             with st.spinner("Fetching 12-month Sentinel-2 NDVI & Landsat 8/9 LST for both locations..."):
                 def _parse_place_or_coords(raw: str):
@@ -491,7 +465,7 @@ with tab_live:
         post_e = st.date_input("Post-Flood Window End", value=datetime.date.today())
     with fc3:
         db_drop = st.slider("Backscatter Drop Threshold (dB)", min_value=-7.0, max_value=-1.5, value=-3.5, step=0.5)
-        run_flood = st.button("Map Newly Inundated Flood Zones (SAR dB)")
+        run_flood = st.button("Map Newly Inundated Flood Zones (SAR dB)", key="btn_unique_7")
 
     if run_flood:
         try:
@@ -531,7 +505,7 @@ with tab_tiles:
     lon_val = c_lon.number_input("Longitude", value=82.2176, format="%.6f")
     notes_val = st.text_input("Notes (Optional)", placeholder="e.g. Godavari River estuary bend near Yanam")
 
-    if st.button("Save & Index Reference Tile"):
+    if st.button("Save & Index Reference Tile", key="btn_unique_8"):
         if tile_file and place_name:
             os.makedirs("data/uploads", exist_ok=True)
             tmp_p = f"data/uploads/ref_{tile_file.name}"
